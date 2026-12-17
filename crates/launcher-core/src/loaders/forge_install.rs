@@ -13,7 +13,8 @@ use super::fabric::version_token_ok;
 use super::forge::{installer_coords, installer_url};
 use super::installer::{InstallProfile, InstallerJar, ModernProfile, Processor};
 use super::processors::{
-    ProcessorContext, ProcessorPlan, clear_marker, marker_ready, outputs_ok, plan_processors, write_marker,
+    ProcessorContext, ProcessorPlan, clear_marker, marker_ready, mojmaps_task, outputs_ok, plan_processors,
+    write_marker,
 };
 use super::{ComponentInstaller, ComponentSpec};
 use crate::builds::ids::validate_component_id;
@@ -244,6 +245,10 @@ impl ComponentInstaller {
         .await
         .map_err(internal)??;
         let total = plan.calls.len();
+        let version: serde_json::Value = fs::read(version_json_path(&self.mc_dir, mc))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
         for (index, call) in plan.calls.iter().enumerate() {
             progress(InstallProgress::status(
                 Text::key("loader_installer_step")
@@ -251,6 +256,11 @@ impl ComponentInstaller {
                     .param("step", (index + 1).to_string())
                     .param("total", total.to_string()),
             ));
+            if let Some(task) = mojmaps_task(call, &version) {
+                tracing::info!("Mojang's mappings for {mc} come through the launcher's downloader");
+                self.minecraft.downloader().download_one(task, &|_| {}).await?;
+                continue;
+            }
             let (runner, java, call, work) =
                 (self.runner.clone(), java.to_path_buf(), call.clone(), work.clone());
             tokio::task::spawn_blocking(move || -> AppResult<()> {

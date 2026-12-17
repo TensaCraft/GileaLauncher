@@ -18,6 +18,7 @@ use super::installer::ModernProfile;
 use crate::launch::process::JAVA_OPTION_VARIABLES;
 use crate::minecraft::library::library_path;
 use crate::minecraft::version::version_dir;
+use crate::net::downloader::{DownloadTask, ExpectedHash};
 use crate::safe_path::safe_relative;
 use crate::storage::json::write_json_file;
 
@@ -188,6 +189,25 @@ pub fn plan_processors(profile: &ModernProfile, ctx: &ProcessorContext) -> AppRe
         });
     }
     Ok(plan)
+}
+
+/// The Mojang mappings a `DOWNLOAD_MOJMAPS` processor would fetch with Java's own HTTP (one try, no
+/// waiting, the system's DNS only), as a download for the launcher's downloader instead; `None` for
+/// any other processor, or when `version` (the game's version JSON) does not list them.
+pub fn mojmaps_task(call: &ProcessorCall, version: &Value) -> Option<DownloadTask> {
+    let arg = |name: &str| call.args.iter().position(|a| a == name).and_then(|i| call.args.get(i + 1));
+    if arg("--task").map(String::as_str) != Some("DOWNLOAD_MOJMAPS") {
+        return None;
+    }
+    let download = &version["downloads"][format!("{}_mappings", arg("--side")?)];
+    let mut task = DownloadTask::new(download["url"].as_str()?, PathBuf::from(arg("--output")?));
+    if let Some(size) = download["size"].as_u64() {
+        task = task.size(size);
+    }
+    if let Some(sha1) = download["sha1"].as_str() {
+        task = task.hash(ExpectedHash::sha1(sha1));
+    }
+    Some(task)
 }
 
 fn sha1_of(path: &Path) -> Option<String> {
@@ -433,6 +453,42 @@ mod tests {
     }
 
     const PATCHER: &str = "net/minecraftforge/binarypatcher/1.1.1/binarypatcher-1.1.1.jar";
+
+    fn call(args: &[&str]) -> ProcessorCall {
+        ProcessorCall {
+            jar: "net.neoforged.installertools:installertools:2.1.2".into(),
+            classpath: vec![],
+            main_class: "net.neoforged.installertools.ConsoleTool".into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            outputs: vec![],
+        }
+    }
+
+    #[test]
+    fn mojang_s_mappings_are_fetched_by_the_launcher_not_the_processor() {
+        let version = json!({"downloads": {
+            "client_mappings": {"url": "https://piston-data.mojang.com/v1/objects/abc/client.txt", "sha1": "abc", "size": 9},
+            "server_mappings": {"url": "https://piston-data.mojang.com/v1/objects/def/server.txt", "sha1": "def", "size": 7}
+        }});
+        let out = "/mc/libraries/net/minecraft/client/1.21.1/client-1.21.1-mappings.txt";
+        let mojmaps =
+            call(&["--task", "DOWNLOAD_MOJMAPS", "--version", "1.21.1", "--side", "client", "--output", out]);
+        assert_eq!(
+            mojmaps_task(&mojmaps, &version),
+            Some(
+                DownloadTask::new("https://piston-data.mojang.com/v1/objects/abc/client.txt", out)
+                    .size(9)
+                    .hash(ExpectedHash::sha1("abc"))
+            )
+        );
+        let other = call(&["--task", "MERGE_MAPPING", "--left", "a", "--output", out]);
+        assert_eq!(mojmaps_task(&other, &version), None, "another task runs as it is");
+        assert_eq!(
+            mojmaps_task(&mojmaps, &json!({})),
+            None,
+            "no mappings listed: the processor fetches them"
+        );
+    }
 
     #[test]
     fn client_processors_get_their_values() {

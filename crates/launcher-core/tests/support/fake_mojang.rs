@@ -75,6 +75,8 @@ pub enum InstallerStyle {
 
 /// What the fake patcher writes to `{PATCHED}`.
 pub const PATCHED_BYTES: &[u8] = b"patched client";
+/// Mojang's client mappings of every fake vanilla version.
+pub const MAPPINGS_BYTES: &[u8] = b"net.minecraft.A -> a:\n";
 pub const PROCESSOR_MAIN: &str = "net.fake.installer.Patcher";
 
 /// What `add_installer` published.
@@ -227,7 +229,8 @@ impl FakeMojang {
             "id": id, "type": "release", "mainClass": "net.minecraft.client.main.Main",
             "releaseTime": "2024-08-08T12:24:45+00:00",
             "assets": id, "assetIndex": asset_index,
-            "downloads": {"client": self.entry(&format!("clients/{id}.jar"), &client)},
+            "downloads": {"client": self.entry(&format!("clients/{id}.jar"), &client),
+                          "client_mappings": self.entry(&format!("mappings/{id}-client.txt"), MAPPINGS_BYTES)},
             "javaVersion": {"component": JAVA_COMPONENT, "majorVersion": 21},
             "logging": {"client": {"argument": "-Dlog4j.configurationFile=${path}", "file": log, "type": "log4j2-xml"}},
             "arguments": {
@@ -464,10 +467,15 @@ impl FakeMojang {
                         "PATCHED": {"client": format!("[{coords}:client]"), "server": format!("[{coords}:server]")},
                         "PATCHED_SHA": {"client": format!("'{}'", sha1_hex(PATCHED_BYTES)), "server": "''"},
                         "MC_SLIM": {"client": format!("[net.minecraft:client:{mc}-fake:slim]"),
-                                    "server": format!("[net.minecraft:server:{mc}-fake:slim]")}
+                                    "server": format!("[net.minecraft:server:{mc}-fake:slim]")},
+                        "MOJMAPS": {"client": format!("[net.minecraft:client:{mc}-fake:mappings@txt]"),
+                                    "server": format!("[net.minecraft:server:{mc}-fake:mappings@txt]")}
                     },
                     "processors": [
                         {"sides": ["server"], "jar": "net.fake:patcher:1.0", "args": ["--task", "SERVER_ONLY"]},
+                        {"jar": "net.fake:patcher:1.0",
+                         "args": ["--task", "DOWNLOAD_MOJMAPS", "--version", "{MINECRAFT_VERSION}", "--side", "{SIDE}",
+                                  "--output", "{MOJMAPS}"]},
                         {"jar": "net.fake:patcher:1.0", "classpath": ["net.fake:patcher-lib:1.0"],
                          "args": ["--clean", "{MINECRAFT_JAR}", "--apply", "{BINPATCH}", "--slim", "{MC_SLIM}",
                                   "--output", "{PATCHED}"],

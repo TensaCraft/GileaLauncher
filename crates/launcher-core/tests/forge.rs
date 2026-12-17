@@ -15,7 +15,7 @@ use launcher_core::net::downloader::{Downloader, DownloaderConfig};
 use launcher_core::net::meta::MetaClient;
 use launcher_shared::{ErrorCode, LoaderKind};
 use serde_json::Value;
-use support::fake_mojang::{FakeMojang, InstallerStyle, PATCHED_BYTES, PROCESSOR_MAIN};
+use support::fake_mojang::{FakeMojang, InstallerStyle, MAPPINGS_BYTES, PATCHED_BYTES, PROCESSOR_MAIN};
 use support::fake_processors::FakeRunner;
 
 struct Setup {
@@ -107,6 +107,21 @@ async fn neoforge_installs_the_same_way() {
         "the base's Java runs the processors"
     );
     assert!(s.mc.join("libraries").join(&neo.patched_path).is_file());
+    let mappings = s.mc.join("libraries/net/minecraft/client/1.21.1-fake/client-1.21.1-fake-mappings.txt");
+    assert_eq!(
+        std::fs::read(&mappings).unwrap(),
+        MAPPINGS_BYTES,
+        "Mojang's mappings come through the launcher"
+    );
+    assert!(
+        s.runner
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|call| !call.args.contains(&"DOWNLOAD_MOJMAPS".to_string())),
+        "the processor does not fetch them itself"
+    );
     assert!(
         s.mc.join("libraries")
             .join("net/neoforged/neoforge/21.1.77/neoforge-21.1.77-installer.jar")
