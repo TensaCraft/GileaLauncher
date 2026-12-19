@@ -14,6 +14,9 @@ pub struct ProblemDraft {
     pub code: Option<String>,
     #[serde(default)]
     pub detail: Option<String>,
+    /// The build the problem is about (a game's crash): the report's build starts on it.
+    #[serde(default)]
+    pub build: Option<String>,
 }
 
 /// Whether a module can send reports now, and the problem the user asked to report.
@@ -66,9 +69,16 @@ mod tests {
             title: "Не вдалося встановити: Aero".into(),
             code: Some("download_failed".into()),
             detail: Some("HTTP 503 from piston-data.mojang.com".into()),
+            build: Some("aero".into()),
         };
         assert_eq!(reported_problem(&report_action(&draft)), Some(draft));
         assert_eq!(reported_problem("route:/builds"), None, "another action");
         assert_eq!(reported_problem("report:{"), None);
+    }
+
+    #[test]
+    fn a_draft_without_a_build_still_reads() {
+        let draft: ProblemDraft = serde_json::from_str(r#"{"title":"x","code":null,"detail":null}"#).unwrap();
+        assert_eq!(draft, ProblemDraft { title: "x".into(), ..ProblemDraft::default() });
     }
 }

@@ -182,6 +182,7 @@ pub fn App() -> impl IntoView {
                 message: first,
                 allow_report: false,
                 files: Vec::new(),
+                build_key: None,
             }));
         }
         if let Ok(ops) = ipc::call::<OpsSnapshot>("ops_snapshot").await {

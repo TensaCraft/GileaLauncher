@@ -105,6 +105,9 @@ pub struct Alert {
     /// Files and folders the alert offers to open (a crash's report and logs).
     #[serde(default)]
     pub files: Vec<AlertFile>,
+    /// The build a game's crash alert is about: its report opens on that build.
+    #[serde(default)]
+    pub build_key: Option<String>,
 }
 
 /// A file or folder an alert opens: a text file in its program, a folder in the file manager.

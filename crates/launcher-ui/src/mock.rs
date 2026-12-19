@@ -528,7 +528,7 @@ pub fn install() {
                 id: 7,
                 title: Text::key("warning"),
                 message: Text::key("version_crashed_open_logs").param("path", format!(r"{logs}\latest.log")),
-                allow_report: false,
+                allow_report: true,
                 files: vec![
                     file(
                         "open_crash_report",
@@ -539,6 +539,7 @@ pub fn install() {
                     file("open_latest_log", format!(r"{logs}\latest.log"), false),
                     file("open_version_logs", logs.into(), true),
                 ],
+                build_key: Some("aeronautics".into()),
             };
             // The launch goes as usual; the alert follows.
             let answer = builds.borrow_mut().handle(cmd, &args).unwrap_or(Ok(Value::Null));

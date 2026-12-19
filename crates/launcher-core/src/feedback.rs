@@ -389,17 +389,31 @@ impl FeedbackService {
     }
 
     pub fn alert(&self, level: Level, title: Text, message: Text, allow_report: bool) -> u64 {
-        self.raise(level, title, message, allow_report, None, Vec::new())
+        self.raise(level, title, message, allow_report, Extras::default())
     }
 
     /// An alert the user can report: `report` is kept for [`Self::report_context`].
     pub fn alert_with_report(&self, level: Level, title: Text, message: Text, report: ReportContext) -> u64 {
-        self.raise(level, title, message, true, Some(report), Vec::new())
+        self.raise(level, title, message, true, Extras { report: Some(report), ..Extras::default() })
     }
 
-    /// An alert that offers `files` to open (a crash's report and logs); nothing to report.
-    pub fn alert_with_files(&self, level: Level, title: Text, message: Text, files: Vec<AlertFile>) -> u64 {
-        self.raise(level, title, message, false, None, files)
+    /// An alert of build `build_key` that offers `files` to open (a game's crash report and logs)
+    /// and can be reported: the report dialog opens on that build and the user chooses what goes.
+    pub fn alert_for_build(
+        &self,
+        level: Level,
+        title: Text,
+        message: Text,
+        files: Vec<AlertFile>,
+        build_key: String,
+    ) -> u64 {
+        self.raise(
+            level,
+            title,
+            message,
+            true,
+            Extras { files, build_key: Some(build_key), ..Extras::default() },
+        )
     }
 
     /// What a report of alert `id` needs, while it is among the latest reportable ones.
@@ -407,15 +421,8 @@ impl FeedbackService {
         self.lock().reports.iter().find(|(alert, _)| *alert == id).map(|(_, report)| report.clone())
     }
 
-    fn raise(
-        &self,
-        level: Level,
-        title: Text,
-        message: Text,
-        allow_report: bool,
-        report: Option<ReportContext>,
-        files: Vec<AlertFile>,
-    ) -> u64 {
+    fn raise(&self, level: Level, title: Text, message: Text, allow_report: bool, extras: Extras) -> u64 {
+        let Extras { report, files, build_key } = extras;
         let (id, entry) = {
             let mut st = self.lock();
             st.next_notice_id += 1;
@@ -433,7 +440,7 @@ impl FeedbackService {
         if let Some(e) = entry {
             self.sink.activity(&e);
         }
-        self.sink.alert(&Alert { id, title, message, allow_report, files });
+        self.sink.alert(&Alert { id, title, message, allow_report, files, build_key });
         id
     }
 
@@ -460,6 +467,14 @@ impl FeedbackService {
     pub fn module_event(&self, event: &str, payload: &serde_json::Value) {
         self.sink.module_event(event, payload);
     }
+}
+
+/// What an alert may carry besides its text.
+#[derive(Default)]
+struct Extras {
+    report: Option<ReportContext>,
+    files: Vec<AlertFile>,
+    build_key: Option<String>,
 }
 
 pub struct OperationHandle {
@@ -858,6 +873,18 @@ mod tests {
         let plain = fb.warning(Text::raw("y"));
         assert!(!rec.alerts.lock().unwrap()[1].allow_report);
         assert_eq!(fb.report_context(plain), None, "a plain alert has nothing to report");
+    }
+
+    #[test]
+    fn an_alert_for_a_build_can_be_reported_and_names_it() {
+        let (fb, rec, _) = setup();
+        let id =
+            fb.alert_for_build(Level::Error, Text::key("warning"), Text::raw("x"), Vec::new(), "aero".into());
+        let alert = rec.alerts.lock().unwrap()[0].clone();
+        assert_eq!((alert.id, alert.allow_report, alert.build_key.as_deref()), (id, true, Some("aero")));
+        assert_eq!(fb.report_context(id), None, "the user's choice builds the report");
+        fb.warning(Text::raw("y"));
+        assert_eq!(rec.alerts.lock().unwrap()[1].build_key, None);
     }
 
     #[test]

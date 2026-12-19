@@ -13,6 +13,7 @@ pub fn draft_of(text: &str, error: &AppError) -> ProblemDraft {
         title: text.to_string(),
         code: serde_json::to_value(error.code).ok().and_then(|v| v.as_str().map(str::to_string)),
         detail: Some(error.detail.clone()).filter(|d| !d.trim().is_empty()),
+        build: None,
     }
 }
 

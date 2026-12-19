@@ -2,7 +2,8 @@
 //! whatever the code; later, anything but code 0 is. A game the launcher stopped just exits.
 //! Modules' watches (`GameWatch`) may see that a running game cannot go on (it is stopped and
 //! counts as a crash) and may tell the user what a crash was; otherwise a crash raises an alert
-//! that opens its report and logs (nothing of a game's crash is sent).
+//! that opens its report and logs and can be reported (nothing of a game's crash is sent unless the
+//! user chooses it in the report dialog).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -36,7 +37,7 @@ fn emit(sink: &dyn EventSink, watch: &Watch, state: GameState) {
 
 /// What the crash's alert opens: the crash's own file (a crash report, Java's `hs_err` log), the
 /// game's log and the folder of its logs, each that is there. A game's crash is its build's (its
-/// mods, most often), not the launcher's: nothing of it is sent.
+/// mods, most often), not the launcher's: it is sent only when the user chooses it in a report.
 fn crash_files(watch: &Watch, artifact: Option<&Path>) -> Vec<AlertFile> {
     let logs = watch.game_dir.join("logs");
     let latest = logs.join("latest.log");
@@ -92,7 +93,7 @@ fn crashed(
         feedback.note(Level::Error, message);
     } else {
         let files = crash_files(watch, artifact.as_deref());
-        feedback.alert_with_files(Level::Error, Text::key("warning"), message, files);
+        feedback.alert_for_build(Level::Error, Text::key("warning"), message, files, watch.build_key.clone());
     }
     GameState::Crashed { code, early, log: artifact.map(|p| p.to_string_lossy().into_owned()) }
 }
@@ -360,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn a_crash_opens_its_report_and_logs_and_is_not_sent() {
+    fn a_crash_opens_its_report_and_logs_and_can_be_reported() {
         let dir = tempfile::tempdir().unwrap();
         let logs = dir.path().join("logs");
         let reports = dir.path().join("crash-reports");
@@ -371,8 +372,9 @@ mod tests {
         std::fs::write(&crash, "---- Minecraft Crash Report ----").unwrap();
         let run = run(FakeProcess::exiting_after(1, Duration::from_millis(600), Some(1)), dir.path(), None);
         let alert = run.recorder.alerts.lock().unwrap()[0].clone();
-        assert!(!alert.allow_report, "a game's crash is its builds', not the launcher's");
-        assert_eq!(run.feedback.report_context(alert.id), None);
+        assert!(alert.allow_report, "the user may report it, choosing what goes");
+        assert_eq!(alert.build_key.as_deref(), Some("aero"), "the report opens on the crashed build");
+        assert_eq!(run.feedback.report_context(alert.id), None, "nothing is sent from the alert itself");
         let path = |p: &Path| p.to_string_lossy().into_owned();
         assert_eq!(
             opened(&alert),
