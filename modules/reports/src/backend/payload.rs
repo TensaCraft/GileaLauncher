@@ -23,6 +23,8 @@ pub struct ReportInput {
     /// An object merged into the report's metadata.
     pub metadata: Value,
     pub attachments: Vec<PathBuf>,
+    /// Texts the log carries after the attachments: (title, text).
+    pub sections: Vec<(String, String)>,
 }
 
 /// What the launcher adds to every report.
@@ -46,7 +48,7 @@ pub fn build(input: ReportInput, env: &Env) -> Value {
         "" => "Launcher report",
         title => title,
     };
-    let mut log = combined(&input.attachments, env.app_log.as_deref());
+    let mut log = combined(&input.attachments, &input.sections, env.app_log.as_deref());
     if log.trim().is_empty() {
         log = if input.message.trim().is_empty() { title.to_string() } else { input.message.clone() };
     }

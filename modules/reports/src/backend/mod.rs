@@ -1,5 +1,6 @@
 //! The reports module's backend: a report as the original sends it.
 
+pub mod game;
 pub mod log;
 pub mod payload;
 pub mod redact;
@@ -13,15 +14,20 @@ use launcher_core::modules::{Module, ModuleFuture};
 use launcher_shared::{AppError, ErrorCode};
 use serde_json::{Value, json};
 
-use service::Reports;
+use service::{GameChoice, Reports};
 
 /// `{enabled}`: reports have somewhere to go.
 pub const STATUS: &str = "status";
 /// `{id, title, message}` → `{report_id}`: reports an alert as the user saw it.
 pub const SEND_ALERT: &str = "send_alert";
-/// `{message, contact, error?: {title, code?, detail?}}` → `{report_id}`: reports a problem with
-/// the launcher.
+/// `{message, contact, error?: {title, code?, detail?}, build?, include?: [id]}` → `{report_id}`:
+/// reports a problem with the launcher; with `include`, what the user chose of `build`'s files
+/// (`report_files`) and of `app_log`.
 pub const SEND_PROBLEM: &str = "send_problem";
+/// → `{builds: [{key, name}], last: key | null}`: the builds a problem report can be about.
+pub const REPORT_BUILDS: &str = "report_builds";
+/// `{build}` → the items of that build's folder a report can carry (`game::GameFile`).
+pub const REPORT_FILES: &str = "report_files";
 /// → the launcher's own crash waiting to be reported (`{version, at, message, location, thread}`)
 /// or null.
 pub const LAST_CRASH: &str = "last_crash";
@@ -75,10 +81,18 @@ impl Module for ReportsModule {
             }),
             SEND_PROBLEM => Box::pin(async move {
                 let error = args.get("error").cloned().and_then(|e| serde_json::from_value(e).ok());
-                let report_id =
-                    reports?.send_problem(&text(&args, "message"), &text(&args, "contact"), error).await?;
+                // Only fixed ids are taken from the window, never a path.
+                let choice = args.get("include").and_then(Value::as_array).map(|ids| GameChoice {
+                    build: Some(text(&args, "build")).filter(|b| !b.is_empty()),
+                    include: ids.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+                });
+                let report_id = reports?
+                    .send_problem(&text(&args, "message"), &text(&args, "contact"), error, choice)
+                    .await?;
                 Ok(json!({"report_id": report_id}))
             }),
+            REPORT_BUILDS => Box::pin(async move { Ok(reports?.report_builds()) }),
+            REPORT_FILES => Box::pin(async move { Ok(json!(reports?.report_files(&text(&args, "build"))?)) }),
             LAST_CRASH => Box::pin(async move { Ok(json!(reports?.last_crash())) }),
             SEND_CRASH => Box::pin(async move {
                 let report_id = reports?.send_crash(&text(&args, "message"), &text(&args, "contact")).await?;

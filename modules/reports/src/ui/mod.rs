@@ -72,8 +72,8 @@ mod tests {
 
     use launcher_shared::{AppError, ErrorCode};
 
-    use super::alert::{Failure, ReportState, button_of, failure_of};
-    use super::problem::can_send;
+    use super::alert::{Failure, ReportState, button_of, crash_draft, failure_of};
+    use super::problem::{can_send, size_label};
     use super::*;
 
     #[test]
@@ -97,6 +97,34 @@ mod tests {
         assert_eq!(button_of(ReportState::Sending), ("error_report_sending", false));
         assert_eq!(button_of(ReportState::Sent), ("error_report_sent_button", false));
         assert_eq!(button_of(ReportState::Failed), ("error_report_retry", true));
+    }
+
+    #[test]
+    fn a_game_s_crash_alert_opens_the_dialog_on_its_build_and_another_is_sent_as_it_is() {
+        let alert = |build_key: Option<&str>| launcher_shared::Alert {
+            id: 3,
+            title: launcher_shared::Text::raw("w"),
+            message: launcher_shared::Text::raw("crashed"),
+            allow_report: true,
+            files: Vec::new(),
+            build_key: build_key.map(str::to_string),
+        };
+        assert_eq!(
+            crash_draft(&alert(Some("aero")), "The game crashed".into()),
+            Some(ProblemDraft {
+                title: "The game crashed".into(),
+                build: Some("aero".into()),
+                ..ProblemDraft::default()
+            })
+        );
+        assert_eq!(crash_draft(&alert(None), "x".into()), None);
+    }
+
+    #[test]
+    fn sizes_read_in_bytes_kilobytes_or_megabytes() {
+        assert_eq!(size_label(512), "512 B");
+        assert_eq!(size_label(48 * 1024), "48 KB");
+        assert_eq!(size_label(1536 * 1024), "1.5 MB");
     }
 
     #[test]

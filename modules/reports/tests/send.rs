@@ -7,10 +7,13 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use launcher_core::crash::{self, Crash};
 use launcher_core::feedback::{FeedbackService, NullSink, ReportContext, ReportKind};
+use launcher_core::launch::options::game_dir;
+use launcher_core::recent::RecentService;
 use launcher_core::storage::config::ConfigStore;
+use launcher_core::storage::versions::{Build, VersionStore};
 use launcher_shared::{ErrorCode, Level, Text};
 use module_reports::backend::send::{client, send};
-use module_reports::backend::service::{ProblemError, Reports};
+use module_reports::backend::service::{GameChoice, ProblemError, Reports};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -51,6 +54,8 @@ fn reports(dir: &Path, endpoint: &str) -> Reports {
         crash_dir: dir.join("crashes"),
         app_log: None,
         home: None,
+        versions: None,
+        recent: None,
     }
 }
 
@@ -100,7 +105,7 @@ async fn no_endpoint_no_report() {
 async fn a_problem_report_needs_words_or_an_error() {
     let (url, seen) = server(200, r#"{"ok": true}"#).await;
     let dir = tempfile::tempdir().unwrap();
-    let e = reports(dir.path(), &url).send_problem("  ", "", None).await.unwrap_err();
+    let e = reports(dir.path(), &url).send_problem("  ", "", None, None).await.unwrap_err();
     assert_eq!(e.code, ErrorCode::InvalidInput);
     assert!(bodies(&seen).is_empty(), "nothing is sent");
 }
@@ -117,7 +122,8 @@ async fn a_problem_report_carries_the_launcher_s_log_and_the_error_not_the_game_
         code: Some("download_failed".into()),
         detail: Some("HTTP 503 from piston-data.mojang.com".into()),
     };
-    let id = reports.send_problem("It hangs at 40%", " me@example.com ", Some(error.clone())).await.unwrap();
+    let id =
+        reports.send_problem("It hangs at 40%", " me@example.com ", Some(error.clone()), None).await.unwrap();
     assert_eq!(id, "R-7");
     let body = bodies(&seen).remove(0);
     assert_eq!(
@@ -137,7 +143,7 @@ async fn a_problem_report_carries_the_launcher_s_log_and_the_error_not_the_game_
     assert!(!log.contains("game log"), "no game's files go");
     assert_eq!(reports.contact(), "me@example.com", "the contact is kept for next time");
     // With the error alone, its words are the message.
-    reports.send_problem("", "", Some(error.clone())).await.unwrap();
+    reports.send_problem("", "", Some(error.clone()), None).await.unwrap();
     assert_eq!(bodies(&seen)[1]["message"], error.title.as_str());
 }
 
@@ -217,5 +223,98 @@ async fn a_forgotten_alert_cannot_be_reported() {
     let dir = tempfile::tempdir().unwrap();
     let e = reports(dir.path(), &url).send_alert(999, "", "").await.unwrap_err();
     assert_eq!(e.code, ErrorCode::NotFound);
+    assert!(bodies(&seen).is_empty());
+}
+
+/// Reports with a real store holding build "Aero" (Fabric) whose folder is returned too.
+fn with_aero(dir: &Path, endpoint: &str) -> (Reports, PathBuf) {
+    let versions = Arc::new(VersionStore::open(&dir.join("state"), &dir.join("mc")));
+    let mut build = Build::new("Aero");
+    build.version = Some("1.20.1".into());
+    build.loader = Some("fabric-loader-0.15.0-1.20.1".into());
+    build.loader_version = Some("0.15.0".into());
+    build.client = Some("Fabric".into());
+    versions.create(&mut build).unwrap();
+    let key = build.key.clone();
+    let game = game_dir(&versions.get(&key).unwrap(), versions.minecraft_dir());
+    let mut reports = reports(dir, endpoint);
+    reports.recent = Some(Arc::new(RecentService::new(versions.clone())));
+    reports.versions = Some(versions);
+    (reports, game)
+}
+
+fn choice(build: &str, include: &[&str]) -> Option<GameChoice> {
+    Some(GameChoice { build: Some(build.into()), include: include.iter().map(|s| s.to_string()).collect() })
+}
+
+#[tokio::test]
+async fn the_builds_and_their_files_are_offered() {
+    let dir = tempfile::tempdir().unwrap();
+    let (reports, game) = with_aero(dir.path(), "");
+    write(game.join("logs").join("latest.log"), "game log");
+    let builds = reports.report_builds();
+    assert_eq!(builds["builds"][0]["name"], "Aero");
+    let key = builds["builds"][0]["key"].as_str().unwrap().to_string();
+    assert_eq!(builds["last"], key.as_str(), "its game log shows it was played");
+    let files = reports.report_files(&key).unwrap();
+    assert_eq!(files.iter().map(|f| f.id).collect::<Vec<_>>(), ["latest_log"]);
+    assert_eq!(reports.report_files("nope").unwrap_err().code, ErrorCode::VersionNotFound);
+}
+
+#[tokio::test]
+async fn a_report_carries_the_files_the_user_chose() {
+    let (url, seen) = server(200, r#"{"ok": true, "report_id": 5}"#).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reports, game) = with_aero(dir.path(), &url);
+    reports.app_log = Some(write(dir.path().join("app.log"), "INFO launcher line"));
+    write(game.join("crash-reports").join("crash-1.txt"), "---- Minecraft Crash Report ----");
+    write(game.join("logs").join("latest.log"), "LATEST LOG TEXT");
+    write(game.join("mods").join("sodium.jar"), "");
+    write(game.join("mods").join("lithium.jar.disabled"), "");
+    let key = reports.report_builds()["builds"][0]["key"].as_str().unwrap().to_string();
+    let chosen = choice(&key, &["crash_report", "mods", "app_log", "../../etc/passwd"]);
+    reports.send_problem("It crashes", "", None, chosen).await.unwrap();
+    let body = bodies(&seen).remove(0);
+    assert_eq!(body["title"], "Launcher problem");
+    let log = body["log"].as_str().unwrap();
+    assert!(log.contains("Minecraft Crash Report"), "{log}");
+    assert!(log.contains("--- mods of Aero ---") && log.contains("sodium.jar"), "{log}");
+    assert!(log.contains("lithium.jar (disabled)"), "{log}");
+    assert!(log.contains("launcher line"), "{log}");
+    assert!(!log.contains("LATEST LOG TEXT"), "not chosen");
+    let build = &body["metadata"]["build"];
+    assert_eq!(
+        (
+            build["name"].as_str(),
+            build["version"].as_str(),
+            build["loader"].as_str(),
+            build["client"].as_str()
+        ),
+        (Some("Aero"), Some("1.20.1"), Some("fabric-loader-0.15.0-1.20.1"), Some("Fabric"))
+    );
+    assert_eq!(build["key"], key.as_str());
+    assert_eq!(body["metadata"]["included"], json!(["crash_report", "mods", "app_log"]));
+}
+
+#[tokio::test]
+async fn without_the_launcher_log_chosen_it_is_not_sent() {
+    let (url, seen) = server(200, r#"{"ok": true}"#).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut reports, game) = with_aero(dir.path(), &url);
+    reports.app_log = Some(write(dir.path().join("app.log"), "INFO launcher line"));
+    write(game.join("logs").join("latest.log"), "LATEST LOG TEXT");
+    let key = reports.report_builds()["builds"][0]["key"].as_str().unwrap().to_string();
+    reports.send_problem("x", "", None, choice(&key, &["latest_log"])).await.unwrap();
+    let log = bodies(&seen).remove(0)["log"].as_str().unwrap().to_string();
+    assert!(log.contains("LATEST LOG TEXT") && !log.contains("launcher line"), "{log}");
+}
+
+#[tokio::test]
+async fn an_unknown_build_sends_nothing() {
+    let (url, seen) = server(200, r#"{"ok": true}"#).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (reports, _) = with_aero(dir.path(), &url);
+    let e = reports.send_problem("x", "", None, choice("nope", &["latest_log"])).await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::VersionNotFound);
     assert!(bodies(&seen).is_empty());
 }

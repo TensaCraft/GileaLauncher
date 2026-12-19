@@ -5,6 +5,7 @@ use launcher_shared::{Alert, AppError, ErrorCode, Level};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use ui_kit::i18n::{I18nCtx, use_i18n};
+use ui_kit::problem::{ProblemDraft, use_problem_reporter};
 use ui_kit::{Button, Variant, use_toasts};
 
 use super::{api, state};
@@ -56,10 +57,21 @@ pub fn failure_text(i18n: I18nCtx, error: &AppError) -> String {
     i18n.tp("error_report_failed", &[("error", why)])
 }
 
+/// The problem to report from `alert` (its text told as `message`) when it is a game's crash,
+/// whose report the user composes in the problem dialog; none for an alert that is sent as it is.
+pub fn crash_draft(alert: &Alert, message: String) -> Option<ProblemDraft> {
+    alert.build_key.clone().map(|build| ProblemDraft {
+        title: message,
+        build: Some(build),
+        ..ProblemDraft::default()
+    })
+}
+
 #[component]
 pub fn ReportButton(alert: Alert) -> impl IntoView {
     let i18n = use_i18n();
     let toasts = use_toasts();
+    let reporter = use_problem_reporter();
     let enabled = state::enabled();
     let report = RwSignal::new(ReportState::Idle);
     let alert = StoredValue::new(alert);
@@ -67,8 +79,12 @@ pub fn ReportButton(alert: Alert) -> impl IntoView {
         if !button_of(report.get_untracked()).1 {
             return;
         }
-        report.set(ReportState::Sending);
         let alert = alert.get_value();
+        if let Some(draft) = crash_draft(&alert, i18n.text(&alert.message)) {
+            reporter.request.set(Some(draft));
+            return;
+        }
+        report.set(ReportState::Sending);
         let (title, message) = (i18n.text(&alert.title), i18n.text(&alert.message));
         spawn_local(async move {
             match api::send_alert(alert.id, &title, &message).await {

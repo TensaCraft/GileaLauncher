@@ -31,6 +31,7 @@ fn input(title: &str, message: &str, attachments: Vec<PathBuf>) -> ReportInput {
         action: "tensacraft_install".into(),
         metadata: json!({"pack_id": "aero"}),
         attachments,
+        sections: Vec::new(),
     }
 }
 
@@ -97,7 +98,7 @@ fn the_combined_log_is_capped() {
     let dir = tempfile::tempdir().unwrap();
     let files: Vec<PathBuf> =
         (0..6).map(|n| write(dir.path(), &format!("{n}.log"), &"y".repeat(FILE_CAP))).collect();
-    let log = combined(&files, None);
+    let log = combined(&files, &[], None);
     assert!(log.len() <= LOG_CAP + 100, "{} bytes", log.len());
     assert!(log.contains("--- middle of combined log omitted by "));
     assert!(log.starts_with("--- diagnostic file: 0.log ---\n"));
@@ -108,7 +109,7 @@ fn an_unreadable_attachment_is_noted() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("gone.log");
     let app_log = write(dir.path(), "app.log", "launcher started");
-    let log = combined(std::slice::from_ref(&missing), Some(&app_log));
+    let log = combined(std::slice::from_ref(&missing), &[], Some(&app_log));
     assert!(log.contains(&format!("Unable to read {}", missing.display())), "{log}");
     assert!(log.contains("--- launcher app.log ---\nlauncher started"));
 }
@@ -118,7 +119,7 @@ fn the_same_file_is_attached_once() {
     let dir = tempfile::tempdir().unwrap();
     let file = write(dir.path(), "latest.log", "boom");
     let again = dir.path().join(".").join("latest.log");
-    let log = combined(&[file, again], None);
+    let log = combined(&[file, again], &[], None);
     assert_eq!(log.matches("--- diagnostic file: latest.log ---").count(), 1, "{log}");
 }
 
@@ -160,4 +161,15 @@ fn an_empty_log_falls_back_to_the_message() {
     let payload = build(input("Install failed", " ", Vec::new()), &env(None, None));
     assert_eq!(payload["log"], "Install failed");
     assert_eq!(payload["message"], Value::String(" ".into()));
+}
+
+#[test]
+fn a_section_goes_after_the_attachments_and_before_the_launcher_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write(dir.path(), "crash.txt", "the crash");
+    let app_log = write(dir.path(), "app.log", "the launcher");
+    let sections = [("mods of Aero".to_string(), "a.jar\nb.jar".to_string())];
+    let log = combined(&[file], &sections, Some(&app_log));
+    let at = |needle: &str| log.find(needle).unwrap_or_else(|| panic!("{needle} in {log}"));
+    assert!(at("the crash") < at("--- mods of Aero ---\na.jar\nb.jar") && at("b.jar") < at("the launcher"));
 }

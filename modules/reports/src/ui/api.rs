@@ -38,12 +38,49 @@ pub struct Crash {
     pub location: String,
 }
 
+/// A build a problem report can be about.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct BuildChoice {
+    pub key: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Builds {
+    pub builds: Vec<BuildChoice>,
+    /// The build played last.
+    pub last: Option<String>,
+}
+
+/// An item of a build's folder a report can carry.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct GameFile {
+    pub id: String,
+    pub name: Option<String>,
+    pub size: Option<u64>,
+    /// How many mods (the mod list only).
+    pub count: Option<usize>,
+}
+
+pub async fn report_builds() -> Result<Builds, AppError> {
+    ipc::module_invoke(crate::ID, "report_builds", &Value::Null).await
+}
+
+pub async fn report_files(build: &str) -> Result<Vec<GameFile>, AppError> {
+    ipc::module_invoke(crate::ID, "report_files", &json!({"build": build})).await
+}
+
+/// `include`: the ids of what the user chose to carry (the build's files and `app_log`).
 pub async fn send_problem(
     message: &str,
     contact: &str,
     error: Option<&ProblemDraft>,
+    build: Option<&str>,
+    include: &[String],
 ) -> Result<Sent, AppError> {
-    let args = json!({"message": message, "contact": contact, "error": error});
+    let args = json!({
+        "message": message, "contact": contact, "error": error, "build": build, "include": include,
+    });
     ipc::module_invoke(crate::ID, "send_problem", &args).await
 }
 

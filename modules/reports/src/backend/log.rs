@@ -61,8 +61,9 @@ pub fn cap(text: &str, cap: usize, what: &str) -> String {
     format!("{}\n--- middle of {what} omitted by {APP_NAME} ---\n{}", &text[..head], &text[tail..])
 }
 
-/// A report's log: each attachment once, then the launcher's own log, within [`LOG_CAP`].
-pub fn combined(attachments: &[PathBuf], app_log: Option<&Path>) -> String {
+/// A report's log: each attachment once, the `sections` (title, text) after them, then the
+/// launcher's own log, within [`LOG_CAP`].
+pub fn combined(attachments: &[PathBuf], sections: &[(String, String)], app_log: Option<&Path>) -> String {
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut parts: Vec<String> = Vec::new();
     for path in attachments {
@@ -74,6 +75,9 @@ pub fn combined(attachments: &[PathBuf], app_log: Option<&Path>) -> String {
         let name =
             path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into());
         parts.push(format!("--- diagnostic file: {name} ---\n{}", excerpt(path, FILE_CAP)));
+    }
+    for (title, text) in sections {
+        parts.push(format!("--- {title} ---\n{text}"));
     }
     if let Some(app_log) = app_log {
         parts.push(format!("--- launcher app.log ---\n{}", excerpt(app_log, FILE_CAP)));
