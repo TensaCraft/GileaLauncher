@@ -13,7 +13,12 @@ pub const NIGHTLY_RELEASE: &str = "https://api.github.com/repos/horizon-rust/hor
 pub const NIGHTLY_TAG: &str = "nightly";
 
 /// The public keys Horizon signs its releases with (their `crates/horizon-release-sign/release-keys.txt`).
-const RELEASE_KEYS: [&str; 1] = ["MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw="];
+const RELEASE_KEYS: [&str; 2] = [
+    // 2026-10-19: GitHub's release environment.
+    "MU4oiIQcCxkZvbwSjjXs7SySCuM6ywRQ3nGaJYZG0gw=",
+    // 2026-12-06: GitLab's release environment.
+    "m++JJAsVOqwwVfOArWR4yvwctB7mxJbeapvFs2ZcUfw=",
+];
 
 /// Whether one of Horizon's keys signed checksums `sums` of release `tag`: `sig` is the base64
 /// Ed25519 signature over `horizon release <tag>\n` followed by the checksums.
