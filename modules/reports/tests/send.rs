@@ -275,7 +275,7 @@ async fn a_report_carries_the_files_the_user_chose() {
     let chosen = choice(&key, &["crash_report", "mods", "app_log", "../../etc/passwd"]);
     reports.send_problem("It crashes", "", None, chosen).await.unwrap();
     let body = bodies(&seen).remove(0);
-    assert_eq!(body["title"], "Launcher problem");
+    assert_eq!(body["title"], "Launcher problem: Aero", "the build names what the report is about");
     let log = body["log"].as_str().unwrap();
     assert!(log.contains("Minecraft Crash Report"), "{log}");
     assert!(log.contains("--- mods of Aero ---") && log.contains("sodium.jar"), "{log}");

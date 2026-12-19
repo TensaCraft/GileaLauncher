@@ -252,9 +252,13 @@ impl Reports {
             None => (Picked { app_log: true, ..Picked::default() }, json!({})),
         };
         self.set_contact(contact)?;
-        let title = match error.as_ref().and_then(|e| e.code.as_deref()) {
-            Some(code) => format!("Launcher error: {code}"),
-            None => "Launcher problem".to_string(),
+        // The chosen build in the title: the list of reports shows what each is about.
+        let build = metadata["build"]["name"].as_str().map(str::trim).filter(|n| !n.is_empty());
+        let title = match (error.as_ref().and_then(|e| e.code.as_deref()), build) {
+            (Some(code), Some(name)) => format!("Launcher error: {code} ({name})"),
+            (Some(code), None) => format!("Launcher error: {code}"),
+            (None, Some(name)) => format!("Launcher problem: {name}"),
+            (None, None) => "Launcher problem".to_string(),
         };
         let message = match (message.trim(), &error) {
             ("", Some(e)) => e.title.trim().to_string(),
