@@ -30,7 +30,8 @@ use launcher_core::storage::versions::{Build, VersionStore};
 use launcher_shared::branding::MS_CLIENT_ID;
 use launcher_shared::recent::Join;
 use launcher_shared::{
-    ActivityEntry, Alert, AppError, ErrorCode, GameEvent, GameState, LoaderKind, OpsSnapshot, Text, Toast,
+    ActivityEntry, Alert, AppError, ErrorCode, GameEvent, GameState, Level, LoaderKind, OpsSnapshot, Text,
+    Toast,
 };
 use serde_json::{Value, json};
 use support::fake_files::Served;
@@ -42,11 +43,14 @@ struct Recorder {
     games: Mutex<Vec<GameState>>,
     alerts: Mutex<Vec<Alert>>,
     toasts: Mutex<Vec<Toast>>,
+    activity: Mutex<Vec<ActivityEntry>>,
 }
 
 impl EventSink for Recorder {
     fn ops(&self, _: &OpsSnapshot) {}
-    fn activity(&self, _: &ActivityEntry) {}
+    fn activity(&self, entry: &ActivityEntry) {
+        self.activity.lock().unwrap().push(entry.clone());
+    }
     fn toast(&self, toast: &Toast) {
         self.toasts.lock().unwrap().push(toast.clone());
     }
@@ -1107,4 +1111,56 @@ async fn a_build_whose_engine_is_not_there_does_not_start() {
     let err = w.launcher.launch(request(&key)).await.unwrap_err();
     assert_eq!((err.code, err.params["version"].as_str()), (ErrorCode::Unsupported, "Двигун"));
     assert!(w.recorder.games.lock().unwrap().is_empty());
+}
+
+/// A skin cache file a failed write filled with zeros: the mod never rewrites it.
+fn zero_skin(dir: &std::path::Path) -> PathBuf {
+    let cache = dir.join("CustomSkinLoader").join("caches");
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::write(cache.join("healthy"), b"\x89PNG").unwrap();
+    std::fs::write(cache.join("zeros"), [0u8; 64]).unwrap();
+    cache
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_removes_skin_cache_files_of_only_zeros_and_says_so() {
+    let w = world().await;
+    w.auth.create_offline("Steve").unwrap();
+    let key = w.build("Aero", &["-Dfake.after=200"]).await;
+    let dir = game_dir(&w.versions.get(&key).unwrap(), &w.mc);
+    let cache = zero_skin(&dir);
+    std::fs::write(dir.join("options.txt"), [0u8; 8]).unwrap();
+    w.launcher.launch(request(&key)).await.unwrap();
+    w.wait_for(finished);
+    assert!(!cache.join("zeros").exists());
+    assert_eq!(std::fs::read(cache.join("healthy")).unwrap(), b"\x89PNG");
+    assert_eq!(
+        std::fs::read(dir.join("options.txt")).unwrap(),
+        [0u8; 8],
+        "files outside the skin caches stay"
+    );
+    let noted = Text::key("cache_repaired").param("version", "Aero").param("count", "1");
+    let activity = w.recorder.activity.lock().unwrap();
+    assert!(activity.iter().any(|e| e.message == noted && e.level == Level::Info), "{activity:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_beside_another_copy_of_the_build_leaves_its_caches() {
+    let w = world().await;
+    w.auth.create_offline("Steve").unwrap();
+    let key = w.build("Aero", &["-Dfake.after=30000"]).await;
+    let dir = game_dir(&w.versions.get(&key).unwrap(), &w.mc);
+    // No cooldown between launches here: the second is meant to start.
+    let timings = LaunchTimings { cooldown: Duration::ZERO, ..w.deps.timings };
+    let launcher = LaunchService::new(LaunchDeps { timings, ..w.deps.clone() });
+    launcher.launch(request(&key)).await.unwrap();
+    let cache = zero_skin(&dir);
+    let duplicate = LaunchRequest { allow_duplicate: true, ..request(&key) };
+    launcher.launch(duplicate).await.unwrap();
+    assert!(cache.join("zeros").is_file(), "the running game may be reading it");
+    let activity = w.recorder.activity.lock().unwrap();
+    assert!(!activity.iter().any(|e| matches!(&e.message, Text::Key { key, .. } if key == "cache_repaired")));
+    drop(activity);
+    assert_eq!(launcher.terminate(&key), 2);
+    w.wait_for(finished);
 }

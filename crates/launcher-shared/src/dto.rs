@@ -434,6 +434,31 @@ pub struct BuildsSnapshot {
     pub builds: Vec<BuildDto>,
 }
 
+/// A cache of a build's game folder that can be cleared (`build_caches`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheItem {
+    /// From the game folder, with `/`.
+    pub path: String,
+    /// Bytes in it (a folder's files together).
+    pub size: u64,
+    /// Files in it (1 for a file).
+    pub files: u64,
+    pub folder: bool,
+    /// A cache the launcher knows is made again by itself.
+    pub known: bool,
+}
+
+/// What clearing a build's caches did (`build_caches_clear`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachesCleared {
+    /// Items that went to the Recycle Bin.
+    pub cleared: u32,
+    /// Bytes in them.
+    pub freed: u64,
+    /// Paths that could not be moved and stayed.
+    pub failed: Vec<String>,
+}
+
 /// A Minecraft version the "Create build" page offers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogVersion {

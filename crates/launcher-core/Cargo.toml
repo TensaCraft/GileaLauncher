@@ -43,6 +43,7 @@ fastnbt.workspace = true
 flate2.workspace = true
 hickory-resolver.workspace = true
 futures-util.workspace = true
+trash.workspace = true
 
 [dev-dependencies]
 # The tests talk to a mock GitHub on this machine.

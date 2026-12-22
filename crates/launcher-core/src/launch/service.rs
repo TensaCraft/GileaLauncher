@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use launcher_shared::recent::Join;
-use launcher_shared::{AppError, AppResult, ErrorCode, GameEvent, GameStartAction, GameState, Text};
+use launcher_shared::{AppError, AppResult, ErrorCode, GameEvent, GameStartAction, GameState, Level, Text};
 
 use super::alive::{game_open, game_processes};
 use super::engine::{EngineContext, GameEngine, engine_of};
@@ -22,6 +22,7 @@ use super::options::{
 use super::process::{GameCommand, SharedProcess, Spawner, prepare_launch_log};
 use super::registry::{LAUNCH_COOLDOWN, LaunchRegistry};
 use crate::auth::service::AuthService;
+use crate::builds::caches;
 use crate::feedback::{EventSink, FeedbackService, OperationHandle, OperationSpec};
 use crate::java::gpu::{GPU_WRITTEN_KEY, GpuPreferenceStore, apply_gpu_mode, nvidia_driver_loaded};
 use crate::java::memory::MemoryLimits;
@@ -351,6 +352,27 @@ impl LaunchService {
             tracing::warn!("An unfinished file change in {} could not be undone: {}", build.name, e.detail);
             d.feedback.warning(
                 Text::key("content_recovery_failed").param("version", &build.name).param("error", e.detail),
+            );
+        }
+        // Skin caches a failed write filled with zeros are never fixed by the mod: removed so it
+        // fetches them again. Not beside a game that runs: it may be reading them.
+        let (folder, running) = (game_dir(build, &d.mc_dir), self.registry.is_active(key));
+        let repaired = tokio::task::spawn_blocking(move || {
+            if running || game_open(&folder) { Vec::new() } else { caches::repair(&folder) }
+        })
+        .await
+        .unwrap_or_default();
+        if !repaired.is_empty() {
+            tracing::info!(
+                "Removed {} empty skin cache files of {}: {repaired:?}",
+                repaired.len(),
+                build.name
+            );
+            d.feedback.note(
+                Level::Info,
+                Text::key("cache_repaired")
+                    .param("version", &build.name)
+                    .param("count", repaired.len().to_string()),
             );
         }
         // Modules may bring the build up to date first (a server build syncs); the launch then goes

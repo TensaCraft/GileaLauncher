@@ -101,6 +101,8 @@ zip = { version = "9.1", default-features = false, features = ["deflate-flate2-z
 lzma-rs = "0.3"
 fastnbt = "2"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+# A build's cleared caches go to the system Recycle Bin / Trash.
+trash = "5.4"
 hickory-resolver = { version = "0.26", default-features = false, features = ["system-config", "tokio", "https-ring", "rustls-platform-verifier"] }
 
 # Dependencies optimised in dev builds too: hashing and unzipping a build's mods (sha2, zip) are
