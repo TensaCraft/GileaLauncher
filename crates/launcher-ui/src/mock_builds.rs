@@ -104,11 +104,11 @@ fn mock_caches() -> Vec<CacheItem> {
     };
     vec![
         row(".cache", 65 * MB, 312, true, true),
-        row("immersive_paintings_cache", 26 * MB, 41, true, false),
+        row("local/crash_assistant/mod_data_cache_v5", 88 * 1024, 196, true, true),
         row(".horizon-cache", 14 * MB, 9, true, true),
         row("dynamic-resource-pack-cache", MB * 14 / 10, 6, true, true),
         row("CustomSkinLoader/caches", 535 * 1024, 12, true, true),
-        row("data/serilum/cache", 1024, 1, true, false),
+        row("etched-sounds/cache.json", 1024, 1, false, false),
         row("usercache.json", 2 * 1024, 1, false, true),
     ]
 }

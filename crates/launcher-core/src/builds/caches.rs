@@ -181,7 +181,7 @@ fn look(dir: &Path, prefix: &str, depth: usize, found: &mut Vec<CacheItem>) {
 }
 
 /// The cache at `path` (`relative` from the game folder, `meta` its own, not a link's target);
-/// `None` when it may hold map data or is neither a file nor a folder.
+/// `None` when it may hold map data, holds no file, or is neither a file nor a folder.
 fn measured(
     path: &Path,
     relative: String,
@@ -197,13 +197,8 @@ fn measured(
         return None;
     }
     let (mut size, mut files) = (0, 0);
-    sum(path, known, read, &mut size, &mut files).then_some(CacheItem {
-        path: relative,
-        size,
-        files,
-        folder: true,
-        known,
-    })
+    let offered = sum(path, known, read, &mut size, &mut files) && files > 0;
+    offered.then_some(CacheItem { path: relative, size, files, folder: true, known })
 }
 
 /// Adds the size and the number of the files below `dir` to `size` and `files`, links left out.
@@ -423,6 +418,14 @@ mod tests {
                 String::from_utf8_lossy(&made.stderr)
             );
         }
+    }
+
+    #[test]
+    fn a_cache_folder_without_files_is_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".cache").join("connector")).unwrap();
+        put(dir.path(), "x_cache/a.bin", b"a");
+        assert_eq!(paths(&scan(dir.path())), ["x_cache"], "there is nothing to clear in `.cache`");
     }
 
     /// Every file under `root` with its bytes, by path from `root`.
@@ -707,6 +710,7 @@ mod tests {
         // One real cache and one real skin cache beside them: the calls do work.
         put(dir.path(), "dynamic-resource-pack-cache/x", b"cache");
         put(dir.path(), "CustomSkinLoader/caches/zeros", &[0; 30]);
+        put(dir.path(), "CustomSkinLoader/caches/skin", b"png");
         let before = files_of(dir.path());
         let found = scan(dir.path());
         assert_eq!(paths(&found), ["CustomSkinLoader/caches", "dynamic-resource-pack-cache"]);
