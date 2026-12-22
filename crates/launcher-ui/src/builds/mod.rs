@@ -2,6 +2,7 @@
 //! build dialogs in the submodules.
 
 pub mod actions;
+pub mod cache_dialog;
 pub mod catalog;
 pub mod deletion;
 pub mod description;

@@ -1,6 +1,6 @@
 //! Build dialogs and the build context menu: Copy asks for the new name,
 //! Delete asks whether the folder and the modules' parts (world backups) go too, as the Delete tab
-//! does (`deletion`).
+//! does (`deletion`); Clear cache is `cache_dialog`.
 
 use launcher_shared::BuildDto;
 use leptos::prelude::*;
@@ -12,6 +12,7 @@ use ui_kit::{
 };
 
 use super::actions::{BuildActions, use_build_actions};
+use super::cache_dialog::{CacheDialog, CacheDialogHost};
 use super::deletion::{DeleteChoices, delete_build};
 use super::launch::{LaunchFlow, use_launch_flow};
 use super::{build_subtitle, check_new_name, unique_name};
@@ -25,6 +26,7 @@ pub fn build_menu_items() -> Vec<Option<(&'static str, &'static str, &'static st
         Some(("copy", "copy", "content_copy", false)),
         Some(("open", "open_directory", "folder_open", false)),
         Some(("shortcut", "create_desktop_shortcut", "add_to_home_screen", false)),
+        Some(("clear_cache", "build_clear_cache", "cleaning_services", false)),
         None,
         Some(("mods", "mods_content_tab", "extension", false)),
         Some(("resourcepacks", "resourcepacks", "palette", false)),
@@ -80,6 +82,7 @@ pub struct BuildDialogs {
     delete_of: RwSignal<Option<BuildDto>>,
     delete_open: RwSignal<bool>,
     delete_choices: DeleteChoices,
+    pub(super) caches: CacheDialog,
 }
 
 impl BuildDialogs {
@@ -92,6 +95,11 @@ impl BuildDialogs {
         self.copy_error.set(None);
         self.copy_of.set(Some(build));
         self.copy_open.set(true);
+    }
+
+    /// Opens «Очистити кеш» for `build`.
+    pub fn caches(&self, build: BuildDto) {
+        self.caches.show(build);
     }
 
     /// Opens Delete with everything ticked (the folder, and the modules' parts once the host sets
@@ -114,6 +122,7 @@ pub fn provide_build_dialogs() -> BuildDialogs {
         delete_of: RwSignal::new(None),
         delete_open: RwSignal::new(false),
         delete_choices: DeleteChoices::new(),
+        caches: CacheDialog::new(),
     };
     provide_context(dialogs);
     dialogs
@@ -184,6 +193,7 @@ pub fn BuildDialogsHost() -> impl IntoView {
         }
     };
     view! {
+        <CacheDialogHost />
         <Dialog open=d.copy_open title=t("copy_version_title") subtitle=Signal::derive(move || copy_info().unwrap_or_default()) icon="content_copy">
             <DialogFooter slot>
                 <Button variant=Variant::Ghost on_click=move |_| d.copy_open.set(false)>{move || i18n.t("cancel")}</Button>
@@ -277,6 +287,7 @@ impl BuildMenu {
             "copy" => self.dialogs.copy(build),
             "open" => self.actions.open_dir(build.key),
             "shortcut" => self.actions.shortcut(build.key),
+            "clear_cache" => self.dialogs.caches(build),
             tab @ ("mods" | "resourcepacks" | "shaders" | "screenshots" | "settings") => {
                 self.store.go(&crate::pages::content::content_path(&build.key, tab))
             }
@@ -333,6 +344,7 @@ mod tests {
                 "copy",
                 "open",
                 "shortcut",
+                "clear_cache",
                 "-",
                 "mods",
                 "resourcepacks",
@@ -351,6 +363,7 @@ mod tests {
                 "copy",
                 "open_directory",
                 "create_desktop_shortcut",
+                "build_clear_cache",
                 "mods_content_tab",
                 "resourcepacks",
                 "shaders_content_tab",

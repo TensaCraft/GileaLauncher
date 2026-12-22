@@ -646,3 +646,11 @@
   .skins-body { grid-template-columns: minmax(0, 1fr); }
   .skins-stage { position: static; }
 }
+
+/* Clear cache: a long path wraps inside the row, the list scrolls, the dialog keeps its width. */
+.cache-list { display: grid; gap: 10px; min-width: 0; max-height: min(320px, 45vh); overflow-y: auto; padding-right: 4px; }
+.cache-row { display: grid; gap: 2px; min-width: 0; }
+.cache-row .choice { align-items: flex-start; min-width: 0; max-width: 100%; text-align: left; }
+.cache-row .choice .check { margin-top: 1px; }
+.cache-row .choice > span:last-child { min-width: 0; overflow-wrap: anywhere; color: var(--text); }
+.cache-row .hint { padding-left: 27px; overflow-wrap: anywhere; }

@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 
 use launcher_shared::{
-    AppError, BuildDto, BuildSettingsDto, BuildSettingsUpdate, BuildsSnapshot, CatalogVersion, ErrorCode,
-    GameEvent, GameState, JavaEntry, JavaList, Level, LoaderBuild, LoaderKind, LoaderOption, MemoryInfo,
-    Text, Toast, names,
+    AppError, BuildDto, BuildSettingsDto, BuildSettingsUpdate, BuildsSnapshot, CacheItem, CachesCleared,
+    CatalogVersion, ErrorCode, GameEvent, GameState, JavaEntry, JavaList, Level, LoaderBuild, LoaderKind,
+    LoaderOption, MemoryInfo, Text, Toast, names,
 };
 use serde_json::{Value, json};
 use ui_kit::ipc;
@@ -88,6 +88,29 @@ pub struct MockBuilds {
     no_profile: bool,
     /// The order the user dragged the builds into.
     order: Vec<String>,
+    /// The caches each build still holds (a vanilla build has none).
+    caches: HashMap<String, Vec<CacheItem>>,
+}
+
+/// What a real Fabric build held (the sizes of a real case).
+fn mock_caches() -> Vec<CacheItem> {
+    const MB: u64 = 1024 * 1024;
+    let row = |path: &str, size: u64, files: u64, folder: bool, known: bool| CacheItem {
+        path: path.into(),
+        size,
+        files,
+        folder,
+        known,
+    };
+    vec![
+        row(".cache", 65 * MB, 312, true, true),
+        row("immersive_paintings_cache", 26 * MB, 41, true, false),
+        row(".horizon-cache", 14 * MB, 9, true, true),
+        row("dynamic-resource-pack-cache", MB * 14 / 10, 6, true, true),
+        row("CustomSkinLoader/caches", 535 * 1024, 12, true, true),
+        row("data/serilum/cache", 1024, 1, true, false),
+        row("usercache.json", 2 * 1024, 1, false, true),
+    ]
 }
 
 const MOCK_LOADER_GAMES: [&str; 4] = ["1.21.1", "1.21", "1.20.6", "1.20.1"];
@@ -115,6 +138,7 @@ impl MockBuilds {
             failing_loaders: Vec::new(),
             no_profile: false,
             order: Vec::new(),
+            caches: HashMap::from([("aeronautics".to_string(), mock_caches())]),
         }
     }
 
@@ -379,6 +403,41 @@ impl MockBuilds {
         Ok(self.snapshot())
     }
 
+    /// The caches build `key` holds.
+    pub fn caches(&self, key: &str) -> Result<Vec<CacheItem>, AppError> {
+        self.find(key)?;
+        Ok(self.caches.get(key).cloned().unwrap_or_default())
+    }
+
+    /// Clears the caches `paths` of build `key`: they are gone from the next listing.
+    pub fn clear_caches(&mut self, key: &str, paths: &[String]) -> Result<CachesCleared, AppError> {
+        let build = self.find(key)?;
+        if build.running {
+            return Err(AppError::new(ErrorCode::BuildRunning, "mock").with_param("version", &build.name));
+        }
+        let held = self.caches.entry(key.to_string()).or_default();
+        if let Some(bad) = paths.iter().find(|p| !held.iter().any(|i| i.path == **p)) {
+            return Err(AppError::new(ErrorCode::InvalidInput, format!("{bad} is not a cache")));
+        }
+        let mut done = CachesCleared::default();
+        held.retain(|item| {
+            let gone = paths.contains(&item.path);
+            if gone {
+                done.cleared += 1;
+                done.freed += item.size;
+            }
+            !gone
+        });
+        Ok(done)
+    }
+
+    fn find(&self, key: &str) -> Result<&BuildDto, AppError> {
+        self.builds
+            .iter()
+            .find(|b| b.key == key)
+            .ok_or_else(|| AppError::new(ErrorCode::VersionNotFound, "mock").with_param("version", key))
+    }
+
     /// Marks `key` running or stopped; returns its name.
     pub fn set_running(&mut self, key: &str, running: bool) -> Option<String> {
         let build = self.builds.iter_mut().find(|b| b.key == key)?;
@@ -508,6 +567,11 @@ impl MockBuilds {
                     toast(Level::Success, Text::key("version_deleted"));
                     to_value(s)
                 })
+            }
+            "build_caches" => self.caches(arg(args, "key")).and_then(to_value),
+            "build_caches_clear" => {
+                let paths: Vec<String> = serde_json::from_value(args["paths"].clone()).unwrap_or_default();
+                self.clear_caches(arg(args, "key"), &paths).and_then(to_value)
             }
             "build_launch" if self.no_profile => Err(AppError::new(ErrorCode::NoProfile, "mock")),
             "build_launch" => {
@@ -683,6 +747,24 @@ mod tests {
         assert!(m.delete(&copy.key, false).is_ok());
         let names: Vec<String> = m.snapshot().builds.into_iter().map(|b| b.name).collect();
         assert_eq!(names, ["Aeronautics", "Ванільна 1.20.1", "Нова"], "sorted by name, ignoring case");
+    }
+
+    #[test]
+    fn cleared_caches_are_gone_from_the_next_listing() {
+        let mut m = MockBuilds::new(false, false);
+        let found = m.caches("aeronautics").unwrap();
+        assert_eq!(found.len(), 7);
+        assert!(m.caches("vanilna_1_20_1").unwrap().is_empty(), "a vanilla build has none");
+        let done = m.clear_caches("aeronautics", &[found[0].path.clone(), found[6].path.clone()]).unwrap();
+        assert_eq!((done.cleared, done.freed), (2, found[0].size + found[6].size));
+        assert_eq!(m.caches("aeronautics").unwrap().len(), 5);
+        assert_eq!(
+            m.clear_caches("aeronautics", &["saves".into()]).unwrap_err().code,
+            ErrorCode::InvalidInput
+        );
+        m.set_running("aeronautics", true);
+        assert_eq!(m.clear_caches("aeronautics", &[]).unwrap_err().code, ErrorCode::BuildRunning);
+        assert_eq!(m.caches("ghost").unwrap_err().code, ErrorCode::VersionNotFound);
     }
 
     #[test]

@@ -979,3 +979,77 @@ async fn settings_wait_out_the_launcher_s_own_short_holds() {
     assert_eq!(busy.code, ErrorCode::InstanceBusy);
     assert!(started.elapsed() < Duration::from_secs(1), "no wait for a hold that is not the launcher's own");
 }
+
+/// A `remove` that deletes for good and notes the paths: the tests never fill the real Recycle Bin.
+fn deleting(seen: &Mutex<Vec<PathBuf>>) -> impl Fn(&Path) -> std::io::Result<()> + '_ {
+    move |path| {
+        seen.lock().unwrap().push(path.to_path_buf());
+        if path.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_build_s_caches_are_listed_and_cleared_while_its_game_is_closed() {
+    let fake = FakeMojang::start().await;
+    fake.add_vanilla("1.21.1");
+    let w = world(&fake);
+    w.service.install_vanilla("Aero", "1.21.1").await.unwrap();
+    let folder = w.games.join("aero");
+    std::fs::create_dir_all(folder.join(".cache")).unwrap();
+    std::fs::write(folder.join(".cache").join("a"), [1u8; 40]).unwrap();
+    std::fs::create_dir_all(folder.join("saves").join("World").join("cache")).unwrap();
+    std::fs::write(folder.join("saves").join("World").join("cache").join("x"), b"world").unwrap();
+
+    let found = w.service.caches("aero").unwrap();
+    assert_eq!(
+        found.iter().map(|i| (i.path.as_str(), i.size, i.known)).collect::<Vec<_>>(),
+        [(".cache", 40, true)]
+    );
+    assert_eq!(w.service.caches("nope").unwrap_err().code, ErrorCode::VersionNotFound);
+
+    let seen = Mutex::new(Vec::new());
+    let done = w.service.clear_caches("aero", &[".cache".into()], || false, &deleting(&seen)).unwrap();
+    assert_eq!((done.cleared, done.freed, done.failed.len()), (1, 40, 0));
+    assert_eq!(*seen.lock().unwrap(), [folder.join(".cache")]);
+    assert!(!folder.join(".cache").exists());
+    assert!(folder.join("saves").join("World").join("cache").join("x").is_file());
+    assert!(w.service.caches("aero").unwrap().is_empty());
+    assert!(w.instances.active_kind(&folder).is_none(), "the folder is free again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn caches_are_not_cleared_while_the_game_runs_or_the_folder_is_busy() {
+    let fake = FakeMojang::start().await;
+    fake.add_vanilla("1.21.1");
+    let w = world(&fake);
+    w.service.install_vanilla("Aero", "1.21.1").await.unwrap();
+    let folder = w.games.join("aero");
+    std::fs::create_dir_all(folder.join(".cache")).unwrap();
+    std::fs::write(folder.join(".cache").join("a"), b"cache").unwrap();
+    let seen = Mutex::new(Vec::new());
+    let remove = deleting(&seen);
+    let paths = [".cache".to_string()];
+
+    assert_eq!(
+        w.service.clear_caches("aero", &paths, || true, &remove).unwrap_err().code,
+        ErrorCode::BuildRunning
+    );
+    let lease = w.instances.try_acquire(&folder, "launch").unwrap();
+    assert_eq!(
+        w.service.clear_caches("aero", &paths, || false, &remove).unwrap_err().code,
+        ErrorCode::InstanceBusy
+    );
+    drop(lease);
+    // Minecraft has its log open: a game the launcher does not know.
+    let log = folder.join("logs").join("latest.log");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    let _open = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&log).unwrap();
+    if cfg!(windows) {
+        assert_eq!(
+            w.service.clear_caches("aero", &paths, || false, &remove).unwrap_err().code,
+            ErrorCode::BuildRunning
+        );
+    }
+    assert!(seen.lock().unwrap().is_empty(), "nothing was removed");
+    assert!(folder.join(".cache").join("a").is_file());
+}

@@ -8,11 +8,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 use launcher_shared::{
-    AppError, AppResult, BuildDto, BuildSettingsDto, BuildSettingsUpdate, BuildsSnapshot, DESCRIPTION_MAX,
-    ErrorCode, LoaderKind, Text, mods_supported,
+    AppError, AppResult, BuildDto, BuildSettingsDto, BuildSettingsUpdate, BuildsSnapshot, CacheItem,
+    CachesCleared, DESCRIPTION_MAX, ErrorCode, LoaderKind, Text, mods_supported,
 };
 use serde_json::{Value, json};
 
+use crate::builds::caches;
 use crate::builds::components::classify;
 use crate::builds::ids::validate_component_id;
 use crate::builds::settings::{apply_options, read_icon, settings_of};
@@ -629,6 +630,39 @@ impl BuildService {
         self.versions.remove(&build.key, delete_files)?;
         self.feedback.success(Text::key("version_deleted"));
         Ok(())
+    }
+
+    /// The caches build `key`'s folder holds that can be cleared (`caches::scan`).
+    pub fn caches(&self, key: &str) -> AppResult<Vec<CacheItem>> {
+        let build = self.find(key)?;
+        Ok(caches::scan(&game_dir(&build, self.versions.minecraft_dir())))
+    }
+
+    /// Moves the caches `paths` (as `caches` listed them) of build `key` out through `remove`
+    /// (the Recycle Bin). Refused while `running()` or a game the launcher does not know has the
+    /// folder open (`game_open`), checked under the folder's lock so no launch slips in between.
+    pub fn clear_caches(
+        &self,
+        key: &str,
+        paths: &[String],
+        running: impl Fn() -> bool,
+        remove: &dyn Fn(&Path) -> io::Result<()>,
+    ) -> AppResult<CachesCleared> {
+        let build = self.find(key)?;
+        let folder = game_dir(&build, self.versions.minecraft_dir());
+        let _lease = self.instances.try_acquire(&folder, "clear_caches")?;
+        if running() || game_open(&folder) {
+            return Err(running_error(&build));
+        }
+        let done = caches::clear(&folder, paths, remove)?;
+        tracing::info!(
+            "Cleared {} caches of {} ({} bytes), {} stayed",
+            done.cleared,
+            build.name,
+            done.freed,
+            done.failed.len()
+        );
+        Ok(done)
     }
 }
 

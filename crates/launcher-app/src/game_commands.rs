@@ -1,6 +1,7 @@
 //! IPC for builds, the Minecraft catalog, Java and memory. Commands that change the
 //! build list announce it on `app://builds`.
 
+use launcher_core::builds::caches;
 use launcher_core::core_app::CoreApp;
 use launcher_core::java::memory::MemoryLimits;
 use launcher_core::java::preferences::now_secs;
@@ -10,8 +11,9 @@ use launcher_core::platform::shortcuts;
 use launcher_core::storage::versions::Build;
 use launcher_shared::recent::{Join, RecentBuild, ServerStatus};
 use launcher_shared::{
-    AppError, AppResult, BuildDto, BuildSettingsDto, BuildSettingsUpdate, BuildsSnapshot, CatalogVersion,
-    ErrorCode, JavaList, LoaderCatalog, LoaderKind, MemoryInfo, PlannedBuild, Text, names,
+    AppError, AppResult, BuildDto, BuildSettingsDto, BuildSettingsUpdate, BuildsSnapshot, CacheItem,
+    CachesCleared, CatalogVersion, ErrorCode, JavaList, LoaderCatalog, LoaderKind, MemoryInfo, PlannedBuild,
+    Text, names,
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -183,6 +185,27 @@ pub async fn build_delete(
         let result = core.builds.delete(&key, delete_files, || core.launcher.is_running(&key));
         let snapshot = announce_builds(&app, &core);
         result.map(|()| snapshot)
+    })
+    .await
+}
+
+/// The caches of build `key` that can be cleared.
+#[tauri::command]
+pub async fn build_caches(state: State<'_, AppState>, key: String) -> AppResult<Vec<CacheItem>> {
+    let core = state.core.clone();
+    blocking(move || core.builds.caches(&key)).await
+}
+
+/// Moves the caches `paths` of build `key` (as `build_caches` listed them) to the Recycle Bin.
+#[tauri::command]
+pub async fn build_caches_clear(
+    state: State<'_, AppState>,
+    key: String,
+    paths: Vec<String>,
+) -> AppResult<CachesCleared> {
+    let core = state.core.clone();
+    blocking(move || {
+        core.builds.clear_caches(&key, &paths, || core.launcher.is_running(&key), &caches::to_trash)
     })
     .await
 }

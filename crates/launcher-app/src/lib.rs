@@ -274,6 +274,8 @@ pub fn run() -> i32 {
             game_commands::build_create_vanilla,
             game_commands::build_copy,
             game_commands::build_delete,
+            game_commands::build_caches,
+            game_commands::build_caches_clear,
             game_commands::build_launch,
             game_commands::build_stop,
             game_commands::recent_builds,
