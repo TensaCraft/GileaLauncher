@@ -305,7 +305,11 @@ async fn an_early_exit_is_a_crash_with_an_alert() {
     let w = world().await;
     w.auth.create_offline("Steve").unwrap();
     let key = w.build("Aero", &["-Dfake.exit=1"]).await;
-    w.launcher.launch(request(&key)).await.unwrap();
+    // The game exits at once, but a busy system may take seconds to start and end its process: the
+    // startup window is one it cannot outlive, so the test sees the launcher, not the system's speed.
+    let timings = LaunchTimings { early_exit: Duration::from_secs(60), ..w.deps.timings };
+    let launcher = LaunchService::new(LaunchDeps { timings, ..w.deps.clone() });
+    launcher.launch(request(&key)).await.unwrap();
     let games = w.wait_for(finished);
     match &games[..] {
         [GameState::Started { .. }, GameState::Crashed { code: Some(1), early: true, log: Some(log) }] => {
