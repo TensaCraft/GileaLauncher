@@ -6,9 +6,7 @@ use launcher_shared::{BuildDto, CacheItem, CachesCleared, Level, units};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use ui_kit::i18n::{I18nCtx, use_i18n};
-use ui_kit::{
-    Button, Checkbox, Dialog, DialogFooter, InFlight, LatestRequest, Toasts, Variant, ipc, use_toasts,
-};
+use ui_kit::{Button, Checkbox, Dialog, DialogFooter, Toasts, Variant, ipc, use_toasts};
 
 use super::build_subtitle;
 use super::dialogs::use_build_dialogs;
@@ -26,6 +24,12 @@ struct ClearArgs {
 }
 
 type Row = (CacheItem, RwSignal<bool>);
+
+/// «Aeronautics · Fabric 1.21.1»: the build's name, then its client and version.
+pub fn named_subtitle(build: &BuildDto) -> String {
+    let rest = build_subtitle(build);
+    if rest.is_empty() { build.name.clone() } else { format!("{} · {rest}", build.name) }
+}
 
 /// Every row ticked: nothing to tick means «Вибрати все» is off.
 pub fn all_chosen(chosen: impl IntoIterator<Item = bool>) -> bool {
@@ -51,6 +55,48 @@ pub fn chosen_paths<'a>(rows: impl IntoIterator<Item = (&'a CacheItem, bool)>) -
     rows.into_iter().filter(|(_, on)| *on).map(|(item, _)| item.path.clone()).collect()
 }
 
+/// Which search and which clear the dialog is on: an answer belongs to the request that asked, and
+/// the dialog never takes one for another build's (or another opening's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Requests {
+    current: u64,
+    /// The request whose clear is running.
+    working: Option<u64>,
+}
+
+impl Requests {
+    /// A new search (an opening, or looking again): the older answers are dropped.
+    fn begin(&mut self) -> u64 {
+        self.current += 1;
+        self.current
+    }
+
+    fn is_current(&self, id: u64) -> bool {
+        self.current == id
+    }
+
+    /// Starts the clear of the request now shown; `None` when that one is at work already.
+    fn start_clear(&mut self) -> Option<u64> {
+        (self.working != Some(self.current)).then(|| {
+            self.working = Some(self.current);
+            self.current
+        })
+    }
+
+    /// The clear of request `id` ended; whether the dialog still shows that request.
+    fn end_clear(&mut self, id: u64) -> bool {
+        if self.working == Some(id) {
+            self.working = None;
+        }
+        self.is_current(id)
+    }
+
+    /// The clear of the request now shown runs (another's does not show here).
+    fn busy(&self) -> bool {
+        self.working == Some(self.current)
+    }
+}
+
 /// State of the dialog; opened through `BuildDialogs::caches`.
 #[derive(Clone, Copy)]
 pub struct CacheDialog {
@@ -59,8 +105,7 @@ pub struct CacheDialog {
     /// `None` while the folder is being searched.
     rows: RwSignal<Option<Vec<Row>>>,
     all: RwSignal<bool>,
-    working: InFlight,
-    latest: StoredValue<LatestRequest, LocalStorage>,
+    requests: RwSignal<Requests>,
     /// The rows' switches live as long as the page that made the dialog, not the call that fills them.
     owner: StoredValue<Option<Owner>>,
     store: AppStore,
@@ -75,8 +120,7 @@ impl CacheDialog {
             build: RwSignal::new(None),
             rows: RwSignal::new(None),
             all: RwSignal::new(false),
-            working: InFlight::new(),
-            latest: StoredValue::new_local(LatestRequest::new()),
+            requests: RwSignal::new(Requests::default()),
             owner: StoredValue::new(Owner::current()),
             store: use_store(),
             i18n: use_i18n(),
@@ -84,18 +128,23 @@ impl CacheDialog {
         }
     }
 
-    /// Opens the dialog for `build` and looks for its caches; an answer that arrives after
-    /// another build was opened is dropped.
+    /// Opens the dialog for `build` and looks for its caches.
     pub fn show(&self, build: BuildDto) {
-        let id = self.latest.with_value(|latest| latest.begin());
-        let key = build.key.clone();
-        self.rows.set(None);
         self.build.set(Some(build));
         self.open.set(true);
+        self.search();
+    }
+
+    /// Looks for the open build's caches (all of them ticked); an answer that arrives after another
+    /// search began is dropped.
+    fn search(&self) {
+        let Some(key) = self.build.with_untracked(|b| b.as_ref().map(|b| b.key.clone())) else { return };
+        let id = self.requests.try_update(Requests::begin).unwrap_or_default();
+        self.rows.set(None);
         let this = *self;
         spawn_local(async move {
             let found = ipc::invoke::<_, Vec<CacheItem>>("build_caches", &KeyArgs { key }).await;
-            if !this.latest.try_with_value(|latest| latest.is_current(id)).unwrap_or(false) {
+            if !this.requests.try_with_untracked(|r| r.is_current(id)).unwrap_or(false) {
                 return;
             }
             match found {
@@ -138,19 +187,23 @@ impl CacheDialog {
         let paths = self.rows.with_untracked(|rows| {
             chosen_paths(rows.iter().flatten().map(|(item, on)| (item, on.get_untracked())))
         });
-        if paths.is_empty() || self.game_runs() || !self.working.start() {
+        if paths.is_empty() || self.game_runs() {
             return;
         }
+        let Some(id) = self.requests.try_update(Requests::start_clear).flatten() else { return };
         let this = *self;
         spawn_local(async move {
             let result =
                 ipc::invoke::<_, CachesCleared>("build_caches_clear", &ClearArgs { key: build.key, paths })
                     .await;
-            this.working.done();
+            // The dialog may show another build by now: then it is left as it is.
+            let shown = this.requests.try_update(|r| r.end_clear(id)).unwrap_or(false);
             let (i18n, toasts) = (this.i18n, this.toasts);
             match result {
                 Ok(done) => {
-                    let _ = this.open.try_set(false);
+                    if shown {
+                        let _ = this.open.try_set(false);
+                    }
                     if done.cleared > 0 {
                         let size = units::size(done.freed, &i18n.lang());
                         toasts.show(Level::Success, i18n.tp("cache_cleared", &[("size", size)]), None);
@@ -160,7 +213,13 @@ impl CacheDialog {
                         toasts.show(Level::Warning, i18n.tp("cache_clear_failed", &[("count", count)]), None);
                     }
                 }
-                Err(e) => crate::shell::failure::failure_toast(toasts, i18n, i18n.error(&e), &e),
+                Err(e) => {
+                    crate::shell::failure::failure_toast(toasts, i18n, i18n.error(&e), &e);
+                    // A row that is stale made it fail: the list is made again, not retried as it is.
+                    if shown && this.open.try_get_untracked().unwrap_or(false) {
+                        this.search();
+                    }
+                }
             }
         });
     }
@@ -180,14 +239,29 @@ pub fn CacheDialogHost() -> impl IntoView {
     let set_all = Callback::new(move |on: bool| {
         c.rows.with_untracked(|rows| rows.iter().flatten().for_each(|(_, row)| row.set(on)));
     });
+    // The game of the build stops while the dialog is open: its folder is free now, and what it
+    // wrote is in the list to see again.
+    Effect::new(move |prev: Option<(Option<String>, bool)>| {
+        let key = c.build.with(|b| b.as_ref().map(|b| b.key.clone()));
+        let runs = c.game_runs();
+        if let Some((before, true)) = &prev
+            && *before == key
+            && !runs
+            && c.open.get_untracked()
+        {
+            c.search();
+        }
+        (key, runs)
+    });
     let empty = move || c.rows.with(|rows| rows.as_ref().is_some_and(Vec::is_empty));
     let nothing_chosen = Signal::derive(move || c.ticked().0 == 0);
+    let working = Signal::derive(move || c.requests.get().busy());
     let blocked = Signal::derive(move || c.game_runs() || nothing_chosen.get());
     view! {
         <Dialog
             open=c.open
             title=t("build_clear_cache")
-            subtitle=Signal::derive(move || c.build.with(|b| b.as_ref().map(build_subtitle).unwrap_or_default()))
+            subtitle=Signal::derive(move || c.build.with(|b| b.as_ref().map(named_subtitle).unwrap_or_default()))
             icon="cleaning_services"
         >
             <DialogFooter slot>
@@ -201,7 +275,7 @@ pub fn CacheDialogHost() -> impl IntoView {
                                 <Button
                                     variant=Variant::Primary
                                     icon="cleaning_services"
-                                    loading=c.working.running()
+                                    loading=working
                                     disabled=blocked
                                     on_click=move |_| c.clear()
                                 >
@@ -263,6 +337,40 @@ mod tests {
         assert!(all_chosen([true, true]));
         assert!(!all_chosen([true, false]));
         assert!(!all_chosen([]), "nothing found: nothing is chosen");
+    }
+
+    #[test]
+    fn the_subtitle_names_the_build_first() {
+        let mut build = BuildDto {
+            name: "Aeronautics".into(),
+            client: Some("Fabric".into()),
+            version: Some("1.21.1".into()),
+            ..BuildDto::default()
+        };
+        assert_eq!(named_subtitle(&build), "Aeronautics · Fabric 1.21.1");
+        build.client = None;
+        build.version = None;
+        assert_eq!(named_subtitle(&build), "Aeronautics");
+    }
+
+    #[test]
+    fn an_answer_belongs_to_the_request_that_asked() {
+        let mut r = Requests::default();
+        let a = r.begin();
+        assert_eq!(r.start_clear(), Some(a));
+        assert_eq!(r.start_clear(), None, "the same dialog clears once at a time");
+        assert!(r.busy());
+        // Another build is opened while A's clear runs: no spinner for it, A's end leaves it alone.
+        let b = r.begin();
+        assert!(!r.busy(), "A's clear does not show in B's dialog");
+        assert!(!r.end_clear(a), "A's end does not close B's dialog");
+        assert!(!r.busy() && r.is_current(b));
+        assert_eq!(r.start_clear(), Some(b));
+        assert!(r.end_clear(b), "B's own end is its dialog's");
+        assert!(!r.busy());
+        // Looking again after a failure drops the older answers.
+        let c = r.begin();
+        assert!(!r.is_current(b) && r.is_current(c));
     }
 
     #[test]

@@ -364,7 +364,7 @@ impl LaunchService {
         .unwrap_or_default();
         if !repaired.is_empty() {
             tracing::info!(
-                "Removed {} empty skin cache files of {}: {repaired:?}",
+                "Removed {} damaged skin cache files of {}: {repaired:?}",
                 repaired.len(),
                 build.name
             );

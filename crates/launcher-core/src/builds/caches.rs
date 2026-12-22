@@ -16,60 +16,90 @@ use crate::safe_path::safe_relative;
 /// How deep in the game folder a cache is looked for (the folder's children are level 1).
 const MAX_DEPTH: usize = 4;
 
-/// Names (compared in lower case) that are never entered or offered, at any level: the player's
-/// own data and the launcher's. `.lss/cache` is Voxy's far chunks per server, not a throw-away cache.
-const PROTECTED: &[&str] = &[
+/// Names that start with one of these (lower case, any case in the folder) are never entered or
+/// offered, at any level, files and folders alike: the player's own data and the launcher's.
+/// A name is no sign of a cache just because it holds "cache" (a world called «Geocache»), so the
+/// rule errs on the side of not offering: a cache that is left costs a few megabytes, a world that
+/// goes costs the player's work. `.lss/cache` is Voxy's far chunks per server, not a throw-away cache.
+const PROTECTED_PREFIXES: &[&str] = &[
     "saves",
-    "config",
-    "defaultconfigs",
+    "world",
     "mods",
-    "resourcepacks",
-    "shaderpacks",
-    "schematics",
-    "screenshots",
-    "logs",
-    "crash-reports",
-    "sablexaeromaps",
-    ".voxy",
-    ".lss",
+    "config",
+    "defaultconfig",
+    "resourcepack",
+    "shaderpack",
+    "datapack",
+    "schematic",
+    "screenshot",
     "journeymap",
     "voxelmap",
     "ftbchunks",
-    "distant_horizons_server_data",
+    "distant_horizons",
+    "distanthorizons",
+    "sablexaeromaps",
+    "xaero",
+    "voxy",
+    ".voxy",
+    ".lss",
+    ".bobby",
+    "kubejs",
+    "scripts",
+    "replay_",
+    ".launcher",
 ];
 
-/// Name starts (lower case) that are protected too: Xaero's folders (maps, waypoints and their
-/// backups), Voxy's, and the launcher's own (`.launcher`, `.launcher-locks`).
-const PROTECTED_PREFIXES: &[&str] = &["xaero", "voxy", ".launcher"];
+/// Protected by the whole name (lower case).
+const PROTECTED_NAMES: &[&str] = &["logs", "crash-reports"];
 
-/// Folders of map data (lower case). A cache folder that holds one at any depth is not offered:
-/// the data inside may not be made again. Only folder names count: `.cache/connector` holds files
-/// named `voxy-….jar`, and `.horizon-cache/resourcepacks` is harmless.
-const MAP_DATA: &[&str] = &[
+/// Protected when the name holds this (lower case): backups of worlds, whatever they are called.
+const PROTECTED_PART: &str = "backup";
+
+/// Folders that hold map data or worlds start with one of these (lower case); a name that holds
+/// `backup` is one too. A cache folder with such a folder at any depth is not offered at all: the
+/// data inside may not be made again. Only folder names count: `.cache/connector` holds files named
+/// `voxy-….jar`.
+const MAP_DATA_PREFIXES: &[&str] = &[
     "saves",
-    "schematics",
-    "sablexaeromaps",
-    ".voxy",
-    ".lss",
+    "world",
+    "schematic",
     "journeymap",
     "voxelmap",
     "ftbchunks",
-    "distant_horizons_server_data",
+    "distant_horizons",
+    "distanthorizons",
+    "sablexaeromaps",
+    "xaero",
+    "voxy",
+    ".voxy",
+    ".lss",
+    ".bobby",
 ];
 
-/// Name starts of map data folders (lower case).
-const MAP_DATA_PREFIXES: &[&str] = &["xaero", "voxy"];
+/// A world's own folders and file: one inside a cache folder says it holds a world.
+const WORLD_FOLDERS: &[&str] = &["region", "playerdata"];
+const WORLD_FILE: &str = "level.dat";
 
-/// Whether `name` is never entered or offered (see `PROTECTED`).
+/// Whether `name` is never entered or offered (see `PROTECTED_PREFIXES`).
 fn is_protected(name: &str) -> bool {
     let lower = name.to_lowercase();
-    PROTECTED.contains(&lower.as_str()) || PROTECTED_PREFIXES.iter().any(|p| lower.starts_with(p))
+    PROTECTED_NAMES.contains(&lower.as_str())
+        || lower.contains(PROTECTED_PART)
+        || PROTECTED_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
-/// Whether the folder `name` is map data (see `MAP_DATA`).
+/// Whether the folder `name` is map data or a world, or holds one (see `MAP_DATA_PREFIXES`).
 fn is_map_data(name: &str) -> bool {
     let lower = name.to_lowercase();
-    MAP_DATA.contains(&lower.as_str()) || MAP_DATA_PREFIXES.iter().any(|p| lower.starts_with(p))
+    lower.contains(PROTECTED_PART)
+        || MAP_DATA_PREFIXES.iter().any(|p| lower.starts_with(p))
+        || WORLD_FOLDERS.contains(&lower.as_str())
+}
+
+/// Win32 drops the trailing dots and spaces of a name: `saves.` opens `saves`. No name that ends so
+/// is used, on any system.
+fn odd_end(name: &str) -> bool {
+    name.ends_with(['.', ' '])
 }
 
 /// One row per cache known to be made again by itself. A new mod = a new row.
@@ -111,7 +141,7 @@ fn is_link(meta: &fs::Metadata) -> bool {
 /// The name of `entry` when it is one plain component of a path (and valid text, so that the path
 /// `scan` returns names it again).
 fn plain_name(entry: &fs::DirEntry) -> Option<String> {
-    entry.file_name().into_string().ok().filter(|name| safe_relative(name).is_some())
+    entry.file_name().into_string().ok().filter(|name| !odd_end(name) && safe_relative(name).is_some())
 }
 
 /// `name` below `prefix` (empty at the top), with `/`.
@@ -143,7 +173,7 @@ fn look(dir: &Path, prefix: &str, depth: usize, found: &mut Vec<CacheItem>) {
         }
         let relative = below(prefix, &name);
         if name.to_lowercase().contains("cache") {
-            found.extend(measured(&path, relative, &meta));
+            found.extend(measured(&path, relative, &meta, &|p| fs::read_dir(p)));
         } else if meta.is_dir() && depth < MAX_DEPTH {
             look(&path, &relative, depth + 1, found);
         }
@@ -152,7 +182,12 @@ fn look(dir: &Path, prefix: &str, depth: usize, found: &mut Vec<CacheItem>) {
 
 /// The cache at `path` (`relative` from the game folder, `meta` its own, not a link's target);
 /// `None` when it may hold map data or is neither a file nor a folder.
-fn measured(path: &Path, relative: String, meta: &fs::Metadata) -> Option<CacheItem> {
+fn measured(
+    path: &Path,
+    relative: String,
+    meta: &fs::Metadata,
+    read: &dyn Fn(&Path) -> io::Result<fs::ReadDir>,
+) -> Option<CacheItem> {
     let lower = relative.to_lowercase();
     let known = KNOWN.iter().any(|row| row.path.to_lowercase() == lower);
     if meta.is_file() {
@@ -162,20 +197,48 @@ fn measured(path: &Path, relative: String, meta: &fs::Metadata) -> Option<CacheI
         return None;
     }
     let (mut size, mut files) = (0, 0);
-    sum(path, &mut size, &mut files).then_some(CacheItem { path: relative, size, files, folder: true, known })
+    sum(path, known, read, &mut size, &mut files).then_some(CacheItem {
+        path: relative,
+        size,
+        files,
+        folder: true,
+        known,
+    })
 }
 
-/// Adds the size and the number of the files below `dir` to `size` and `files`, links left out;
-/// `false` when a folder of map data is below it. A folder that cannot be read counts for nothing.
-fn sum(dir: &Path, size: &mut u64, files: &mut u64) -> bool {
-    let Ok(entries) = fs::read_dir(dir) else { return true };
-    for entry in entries.flatten() {
-        let Ok(meta) = fs::symlink_metadata(entry.path()) else { continue };
+/// Adds the size and the number of the files below `dir` to `size` and `files`, links left out.
+/// `false` (the folder is not offered) when it may hold more than a cache: a folder of map data or
+/// a world, a `level.dat`, and (unless `known`: `.horizon-cache/resourcepacks` is fine) a folder with
+/// any protected name; or when something in it is odd (see `odd_end`) or cannot be read, because then
+/// what is in it is unknown.
+fn sum(
+    dir: &Path,
+    known: bool,
+    read: &dyn Fn(&Path) -> io::Result<fs::ReadDir>,
+    size: &mut u64,
+    files: &mut u64,
+) -> bool {
+    let Ok(entries) = read(dir) else { return false };
+    for entry in entries {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else { return false };
+        if odd_end(&name) {
+            return false;
+        }
+        // A link may lead to a folder: its name counts like a folder's. It is never followed.
+        if meta.is_dir() || is_link(&meta) {
+            if is_map_data(&name) || (!known && is_protected(&name)) {
+                return false;
+            }
+        } else if name.eq_ignore_ascii_case(WORLD_FILE) {
+            return false;
+        }
         if is_link(&meta) {
             continue;
         }
         if meta.is_dir() {
-            if is_map_data(&entry.file_name().to_string_lossy()) || !sum(&entry.path(), size, files) {
+            if !sum(&entry.path(), known, read, size, files) {
                 return false;
             }
         } else if meta.is_file() {
@@ -222,7 +285,7 @@ fn remove_zeros(dir: &Path, prefix: &str, gone: &mut Vec<String>) {
         } else if meta.is_file() && meta.len() > 0 && only_zeros(&path) {
             match fs::remove_file(&path) {
                 Ok(()) => gone.push(relative),
-                Err(e) => tracing::warn!("Unable to remove the empty cache file {}: {e}", path.display()),
+                Err(e) => tracing::warn!("Unable to remove the damaged cache file {}: {e}", path.display()),
             }
         }
     }
@@ -287,10 +350,13 @@ fn remove_checked(
     let relative = safe_relative(&item.path).ok_or_else(|| io::Error::other("not a plain path"))?;
     let mut at = game_dir.to_path_buf();
     for part in relative.components() {
+        let name = part.as_os_str().to_string_lossy();
+        if odd_end(&name) || is_protected(&name) {
+            return Err(io::Error::other("a protected or odd name on the way"));
+        }
         at.push(part);
-        let meta = fs::symlink_metadata(&at)?;
-        if is_link(&meta) || is_protected(&part.as_os_str().to_string_lossy()) {
-            return Err(io::Error::other("a link or protected folder on the way"));
+        if is_link(&fs::symlink_metadata(&at)?) {
+            return Err(io::Error::other("a link on the way"));
         }
     }
     if fs::symlink_metadata(&at)?.is_dir() != item.folder {
@@ -600,6 +666,38 @@ mod tests {
         put(root, ".lss/cache/server/minecraft_overworld.bin", b"far chunks");
         put(root, "local/ftbchunks/data/cache", b"chunks");
         put(root, "xaero/some_cache/x", b"waypoints");
+        // What the player keeps under other names, and a world called «Geocache»: a name with
+        // "cache" in it is no reason to take it.
+        for kept in [
+            "saves_old/World/cachedata.dat",
+            "saves - Copy/Geocache/level.dat",
+            "saves - Copy/Geocache/region/r.0.0.mca",
+            "backups/Geocache-2026-12-01.zip",
+            "simplebackups/Cache Valley/x.dat",
+            "worlds/cache/x.dat",
+            "kubejs/server_scripts/cache.js",
+            "kubejs/data/x/cache/x.json",
+            "scripts/cache_upgrades.zs",
+            "datapacks/cache_loot.zip",
+            "mods_disabled/recipecache-1.0.jar",
+            "config - Copy/entityculling-cache.json",
+            "replay_recordings/cache run.mcpr",
+            ".bobby/geocache.net",
+            "journeymap_cache/x.png",
+            "Geocache/level.dat",
+            "Geocache/region/r.0.0.mca",
+            "Geocache/playerdata/p.dat",
+            "tools/Geocache/level.dat",
+            "cache_a/mods/x.jar",
+            "cache_b/config/x.toml",
+            "cache_c/Geocache/level.dat",
+            "cache_c/Geocache/region/r.0.0.mca",
+            "cache_d/deep/playerdata/p.dat",
+            "cache_e/deep/Backup 1/x",
+            "cache_f/logs/latest.log",
+        ] {
+            put(root, kept, b"the player's");
+        }
     }
 
     #[test]
@@ -621,6 +719,84 @@ mod tests {
             !path.starts_with("dynamic-resource-pack-cache") && !path.starts_with("CustomSkinLoader/caches")
         });
         assert_eq!(files_of(dir.path()), expected, "every file of the player's is there, with its bytes");
+    }
+
+    #[test]
+    fn a_cache_with_player_data_inside_is_not_offered_but_known_ones_may_hold_pack_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        // Not known: any protected folder inside keeps it out.
+        put(dir.path(), "x_cache/resourcepacks/pack.zip", b"zip");
+        put(dir.path(), "y_cache/a/b/shaderpacks/s.zip", b"zip");
+        // Known: pack folders are fine, a world or a level is not.
+        put(dir.path(), ".horizon-cache/resourcepacks/pack.zip", b"zip");
+        put(dir.path(), ".cache/mods/x.jar", b"jar");
+        put(dir.path(), "usercache.json", b"[]");
+        put(dir.path(), "dynamic-data-pack-cache/world/x", b"w");
+        put(dir.path(), "dynamic-resource-pack-cache/a/level.dat", b"w");
+        put(dir.path(), "local/crash_assistant/mod_data_cache_v4/region/r", b"w");
+        put(dir.path(), "local/crash_assistant/mod_data_cache_v5/playerdata/p", b"w");
+        put(dir.path(), "CustomSkinLoader/caches/Backup/x", b"w");
+        assert_eq!(paths(&scan(dir.path())), [".cache", ".horizon-cache", "usercache.json"]);
+    }
+
+    #[test]
+    fn a_link_named_like_map_data_inside_a_cache_keeps_it_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        put(dir.path(), "a_cache/x", b"1");
+        link_dir(&dir.path().join("a_cache/saves"), outside.path());
+        put(dir.path(), "b_cache/x", b"1");
+        assert_eq!(paths(&scan(dir.path())), ["b_cache"]);
+    }
+
+    #[test]
+    fn names_that_win32_reads_as_another_name_are_never_used() {
+        // Win32 drops trailing dots and spaces: `saves.` would open `saves`. Made through the
+        // `\\?\` form, which keeps them.
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        for relative in [
+            "saves./World/cache/x.dat",
+            "mods /cache/x.dat",
+            "odd_cache./x",
+            "odd_cache /x",
+            "inside_cache/saves./x",
+            "inside_cache2/fine/odd. /x",
+            "CustomSkinLoader/caches/zeros.",
+            "CustomSkinLoader/caches/zeros ",
+        ] {
+            let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, if relative.starts_with("Custom") { &[0u8; 8][..] } else { b"data" }).unwrap();
+        }
+        put(&root, "fine_cache/x", b"ok");
+        assert_eq!(paths(&scan(&root)), ["fine_cache"]);
+        assert!(repair(&root).is_empty(), "files named so are left alone");
+        // A path that is odd is refused by the check right before the removal as well.
+        let odd = CacheItem { path: "odd_cache.".into(), size: 4, files: 1, folder: true, known: false };
+        assert!(remove_checked(&root, &odd, &|_| panic!("must not be removed")).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_all_the_way_is_not_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "x_cache/fine/a", b"1");
+        put(dir.path(), "x_cache/locked/b", b"2");
+        let meta = fs::symlink_metadata(dir.path().join("x_cache")).unwrap();
+        let measure = |read: &dyn Fn(&Path) -> io::Result<fs::ReadDir>| {
+            measured(&dir.path().join("x_cache"), "x_cache".into(), &meta, read)
+        };
+        assert_eq!(measure(&|p| fs::read_dir(p)).map(|i| (i.size, i.files)), Some((2, 2)));
+        let denied = |p: &Path| {
+            if p.ends_with("locked") {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                fs::read_dir(p)
+            }
+        };
+        assert_eq!(measure(&denied), None, "what is in it is unknown, so it is not offered");
+        assert_eq!(measure(&|_| Err(io::Error::from(io::ErrorKind::PermissionDenied))), None);
     }
 
     // clear

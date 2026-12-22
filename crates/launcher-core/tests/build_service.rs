@@ -1040,16 +1040,12 @@ async fn caches_are_not_cleared_while_the_game_runs_or_the_folder_is_busy() {
         ErrorCode::InstanceBusy
     );
     drop(lease);
-    // Minecraft has its log open: a game the launcher does not know.
-    let log = folder.join("logs").join("latest.log");
-    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
-    let _open = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&log).unwrap();
-    if cfg!(windows) {
-        assert_eq!(
-            w.service.clear_caches("aero", &paths, || false, &remove).unwrap_err().code,
-            ErrorCode::BuildRunning
-        );
-    }
+    // A game the launcher does not know holds a world's session.lock.
+    let _open = open_world(&folder, "World");
+    assert_eq!(
+        w.service.clear_caches("aero", &paths, || false, &remove).unwrap_err().code,
+        ErrorCode::BuildRunning
+    );
     assert!(seen.lock().unwrap().is_empty(), "nothing was removed");
     assert!(folder.join(".cache").join("a").is_file());
 }

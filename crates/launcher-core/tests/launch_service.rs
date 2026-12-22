@@ -1164,3 +1164,27 @@ async fn a_launch_beside_another_copy_of_the_build_leaves_its_caches() {
     assert_eq!(launcher.terminate(&key), 2);
     w.wait_for(finished);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_launch_leaves_the_skin_caches_of_a_game_only_its_folder_shows() {
+    let w = world().await;
+    w.auth.create_offline("Steve").unwrap();
+    let key = w.build("Aero", &["-Dfake.after=200"]).await;
+    let dir = game_dir(&w.versions.get(&key).unwrap(), &w.mc);
+    let cache = zero_skin(&dir);
+    // A game the launcher does not know (it started before a restart) holds a world's session.lock.
+    let world = dir.join("saves").join("World");
+    std::fs::create_dir_all(&world).unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(world.join("session.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    w.launcher.launch(request(&key)).await.unwrap();
+    assert!(cache.join("zeros").is_file(), "the game that has the folder open may be reading it");
+    drop(lock);
+    w.wait_for(finished);
+}

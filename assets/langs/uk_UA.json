@@ -1081,7 +1081,7 @@
   "build_planned_done": "Збірку «{name}» створено: встановлено {done} з {total}",
   "build_planned_failed": "Не вдалося встановити в «{name}»: {titles}",
   "build_planned_settings_failed": "Налаштування збірки «{name}» не збереглися — змініть їх у налаштуваннях збірки",
-  "cache_repaired": "Кеш скінів «{version}» виправлено: видалено порожніх файлів — {count}",
+  "cache_repaired": "Кеш скінів «{version}» виправлено: видалено пошкоджених файлів — {count}",
   "build_clear_cache": "Очистити кеш",
   "cache_dialog_intro": "Ці теки й файли буде переміщено в Кошик. Світи, моди, налаштування, карти й далекі чанки не чіпаються.",
   "cache_loading": "Пошук кешу…",
