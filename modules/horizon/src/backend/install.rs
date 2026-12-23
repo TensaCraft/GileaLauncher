@@ -1,7 +1,8 @@
 //! Horizon's signed builds on this computer, under `<minecraft>/horizon/`, one for each Minecraft
-//! version some build plays (`builds.json`). The newest nightly is looked for at most once a day; a
-//! new one takes the place of its version's only once it is downloaded, unpacked and has answered
-//! `--launch-api`. When the network fails, the one here plays.
+//! version some build plays (`builds.json`). The newest nightly is looked for at most once a day
+//! for each version; a new one takes the place of its version's only once it is downloaded,
+//! unpacked and has answered `--launch-api`. When the network fails, the one here plays. Nothing is
+//! removed while a Horizon build runs or while some build's version cannot be told.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,7 +14,8 @@ use launcher_core::core_app::CoreApp;
 use launcher_core::launch::engine::engine_of;
 use launcher_core::net::downloader::{DownloadProgress, DownloadTask, ExpectedHash};
 use launcher_core::net::meta::MetaClient;
-use launcher_core::storage::json::write_json_file;
+use launcher_core::storage::json::{backup_corrupt_file, write_json_file};
+use launcher_core::storage::versions::{RECORD_FILE, VersionStore};
 use launcher_shared::{AppError, AppResult, ErrorCode};
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Serialize};
@@ -24,32 +26,45 @@ use crate::dto::VersionDto;
 
 /// How long a look at the nightly holds.
 const DAY: u64 = 24 * 60 * 60;
-/// The builds here and when the nightly was last looked at.
+/// The builds here.
 const STATE: &str = "builds.json";
+/// The whole SHA-256 of a build, kept in its folder: what a damaged `builds.json` is rebuilt from.
+const MARKER: &str = "sha256";
+/// How many unstartable builds are remembered.
+const MOST_REFUSED: usize = 8;
 /// The one build's record the launcher kept before `builds.json`.
 const OLD_STATE: &str = "current.json";
 /// The only Minecraft Horizon played while the launcher kept `current.json`: what such a build
 /// that cannot tell plays, and whose resources are in `prepared`.
 const OLD_MINECRAFT: &str = "26.3";
 
-/// A downloaded archive: which one, by its SHA-256.
+/// A downloaded archive: which one, by its SHA-256 (a folder's short id when a rebuilt state could
+/// not tell the whole one, which no release has).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Archive {
     sha256: String,
     archive: String,
+    /// When the nightly was last looked at for this version.
+    #[serde(default)]
+    checked: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 struct State {
-    /// When the nightly was last looked at.
-    checked: u64,
-    /// The newest nightly's Minecraft version.
+    /// The newest nightly's Minecraft version and its archive's SHA-256.
     newest: Option<String>,
-    /// A build whose programs this launcher cannot start: not downloaded again.
-    refused: Option<String>,
+    newest_sha: Option<String>,
+    /// Builds whose programs this launcher cannot start, the latest last: not downloaded again.
+    refused: Vec<String>,
     /// The build in use for each Minecraft version.
     builds: BTreeMap<String, Archive>,
+    /// Folders a rebuild could not identify: left alone this time.
+    #[serde(skip)]
+    unidentified: Vec<PathBuf>,
+    /// The damaged file could not be put aside: it is not written over.
+    #[serde(skip)]
+    keep_file: bool,
 }
 
 /// A build Horizon offers for this computer, as it signed it.
@@ -81,18 +96,20 @@ enum Unproven {
     Silent(AppError),
 }
 
-/// Where builds come from: GitHub, or a test's.
+/// Where builds come from and what the launcher's builds are: GitHub and the core, or a test's.
 trait Source {
     /// The newest nightly.
     async fn nightly(&self) -> AppResult<Release>;
-    /// The newest dated nightly of `game` other than `refused`, if Horizon still has one.
-    async fn dated(&self, game: &str, refused: Option<&str>) -> AppResult<Option<Release>>;
+    /// The newest dated nightly of `game` not among `refused`, if Horizon still has one.
+    async fn dated(&self, game: &str, refused: &[String]) -> AppResult<Option<Release>>;
     /// Downloads `release` and unpacks it into its folder under `root`.
     async fn fetch(&self, root: &Path, release: &Release) -> AppResult<()>;
     /// Whether both programs of `found` answer for its version.
     async fn prove(&self, found: &Installed) -> Result<(), Unproven>;
-    /// The versions the launcher's Horizon builds name.
-    fn named(&self) -> BTreeSet<String>;
+    /// The versions the launcher's Horizon builds name; none when one cannot be told.
+    fn named(&self) -> Option<BTreeSet<String>>;
+    /// Some Horizon build's game runs.
+    fn running(&self) -> bool;
 }
 
 /// What a look at the nightly leaves to do for version `game`.
@@ -108,16 +125,15 @@ enum Step {
     Refused,
 }
 
-/// What to do for `game` when the newest `nightly` plays `newest`, its archive is `sha256`, the
-/// build here for `game` is `here` and `refused` was found unstartable before.
-fn decide(game: &str, newest: &str, sha256: &str, here: Option<&str>, refused: Option<&str>) -> Step {
+/// What to do for `game` when the newest nightly plays `newest`, its archive is `sha256`, the
+/// build here for `game` is `here` and that archive was `refused` before.
+fn decide(game: &str, newest: &str, sha256: &str, here: Option<&str>, refused: bool) -> Step {
     if game != newest {
         return if here.is_some() { Step::Play } else { Step::Dated };
     }
     match here {
-        Some(here) if here == sha256 => Step::Play,
-        Some(_) if refused == Some(sha256) => Step::Play,
-        None if refused == Some(sha256) => Step::Refused,
+        Some(here) if here == sha256 || refused => Step::Play,
+        None if refused => Step::Refused,
         _ => Step::Download,
     }
 }
@@ -177,8 +193,17 @@ fn installed(root: &Path, sha256: &str, game: &str) -> Option<Installed> {
     })
 }
 
+fn lower_hex(text: &str) -> bool {
+    text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn is_sha256(text: &str) -> bool {
-    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    text.len() == 64 && lower_hex(text)
+}
+
+/// A build folder's name: the first twelve digits of its archive's SHA-256.
+fn is_short_id(text: &str) -> bool {
+    text.len() == 12 && lower_hex(text)
 }
 
 impl State {
@@ -192,36 +217,154 @@ impl State {
         games.sort_by_key(|g| release::numbers(g));
         games.into_iter().rev().find_map(|g| self.installed(root, g))
     }
+
+    /// Whether `game`'s nightly was looked at less than a day before `now` (a clock set back or
+    /// ahead: it was not).
+    fn fresh(&self, game: &str, now: u64) -> bool {
+        self.builds.get(game).is_some_and(|b| b.checked <= now && now - b.checked < DAY)
+    }
+
+    fn looked(&mut self, game: &str, now: u64) {
+        if let Some(build) = self.builds.get_mut(game) {
+            build.checked = now;
+        }
+    }
+
+    fn refuse(&mut self, sha256: &str) {
+        self.refused.retain(|s| s != sha256);
+        self.refused.push(sha256.to_string());
+        let extra = self.refused.len().saturating_sub(MOST_REFUSED);
+        self.refused.drain(..extra);
+    }
+
+    /// The entry of `from` goes under `to`, or goes when `to` has its own build.
+    fn relabel(&mut self, from: &str, to: &str) {
+        if let Some(mut entry) = self.builds.remove(from) {
+            entry.checked = 0;
+            self.builds.entry(to.to_string()).or_insert(entry);
+        }
+    }
 }
 
-/// `builds.json`, only what may safely become a path.
-fn read_state(root: &Path) -> Option<State> {
-    let mut state: State = serde_json::from_slice(&fs::read(root.join(STATE)).ok()?).ok()?;
-    state.builds.retain(|game, b| release::game_version(game) && is_sha256(&b.sha256));
+/// What `builds.json` holds.
+enum Stored {
+    Missing,
+    Whole(State),
+    /// Bad JSON, a read error or an entry that cannot be used: nothing of it is trusted.
+    Damaged,
+}
+
+fn read_state(root: &Path) -> Stored {
+    let bytes = match fs::read(root.join(STATE)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Stored::Missing,
+        Err(e) => {
+            tracing::warn!("Unable to read Horizon's builds: {e}");
+            return Stored::Damaged;
+        }
+    };
+    let Ok(mut state) = serde_json::from_slice::<State>(&bytes) else { return Stored::Damaged };
+    let entries = state.builds.len();
+    // Only what may safely become a path.
+    state
+        .builds
+        .retain(|game, b| release::game_version(game) && (is_sha256(&b.sha256) || is_short_id(&b.sha256)));
+    if state.builds.len() != entries {
+        return Stored::Damaged;
+    }
     state.newest = state.newest.filter(|g| release::game_version(g));
-    Some(state)
+    Stored::Whole(state)
+}
+
+/// The version the client says it plays: its kept `--launch-api` reply, else asked now.
+fn reply_game(client: &Path) -> Option<String> {
+    let (reply, succeeded) = engine::reply(client).ok()?;
+    let reply: serde_json::Value = serde_json::from_str(&reply).ok().filter(|_| succeeded)?;
+    reply["minecraft"].as_str().filter(|g| release::game_version(g)).map(str::to_string)
 }
 
 /// What `current.json` told, its build under the version its client says it plays (26.3 when it
-/// cannot tell); `checked` is 0, so the next start looks.
+/// cannot tell); never looked at, so the next start looks.
 fn migrated(root: &Path) -> Option<State> {
-    let old: Archive = serde_json::from_slice(&fs::read(root.join(OLD_STATE)).ok()?).ok()?;
+    #[derive(Deserialize)]
+    struct Current {
+        sha256: String,
+        archive: String,
+    }
+    let old: Current = serde_json::from_slice(&fs::read(root.join(OLD_STATE)).ok()?).ok()?;
     let found = is_sha256(&old.sha256).then(|| installed(root, &old.sha256, OLD_MINECRAFT)).flatten()?;
-    let game = engine::reply(&found.client)
-        .ok()
-        .and_then(|(reply, _)| serde_json::from_str::<serde_json::Value>(&reply).ok())
-        .and_then(|reply| reply["minecraft"].as_str().map(str::to_string))
-        .filter(|game| release::game_version(game))
-        .unwrap_or_else(|| OLD_MINECRAFT.into());
-    Some(State { builds: BTreeMap::from([(game, old)]), ..State::default() })
+    let game = reply_game(&found.client).unwrap_or_else(|| OLD_MINECRAFT.into());
+    let entry = Archive { sha256: old.sha256, archive: old.archive, checked: 0 };
+    Some(State { builds: BTreeMap::from([(game, entry)]), ..State::default() })
 }
 
-fn load(root: &Path) -> State {
-    read_state(root).or_else(|| migrated(root)).unwrap_or_default()
+/// The builds as their folders tell: the version from each client, the SHA-256 from the folder's
+/// marker, else the folder's short id. Of two builds of a version the one with a marker (it was
+/// proven), then the later one.
+fn rebuilt(root: &Path) -> State {
+    let mut state = State::default();
+    let mut best: BTreeMap<String, (bool, SystemTime, Archive)> = BTreeMap::new();
+    for entry in fs::read_dir(root.join("builds")).into_iter().flatten().flatten() {
+        let (dir, name) = (entry.path(), entry.file_name().to_string_lossy().into_owned());
+        if !dir.is_dir() || name.starts_with('.') {
+            continue;
+        }
+        let marked = fs::read_to_string(dir.join(MARKER))
+            .ok()
+            .map(|sha| sha.trim().to_string())
+            .filter(|sha| is_sha256(sha) && sha.starts_with(&name));
+        let found = is_short_id(&name).then(|| installed(root, &name, OLD_MINECRAFT)).flatten();
+        let Some(game) = found.and_then(|found| reply_game(&found.client)) else {
+            state.unidentified.push(dir);
+            continue;
+        };
+        let at = entry.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+        let rank = (marked.is_some(), at);
+        if best.get(&game).is_none_or(|(marked, at, _)| (*marked, *at) < rank) {
+            let archive = archive_name().unwrap_or_default().to_string();
+            let entry = Archive { sha256: marked.unwrap_or(name), archive, checked: 0 };
+            best.insert(game, (rank.0, rank.1, entry));
+        }
+    }
+    state.builds = best.into_iter().map(|(game, (.., entry))| (game, entry)).collect();
+    state
+}
+
+/// The builds here, and whether `builds.json` was damaged. Asks the programs that have no kept
+/// reply, so never on an async worker.
+fn load(root: &Path) -> (State, bool) {
+    let (mut state, damaged) = match read_state(root) {
+        Stored::Whole(state) => (state, false),
+        Stored::Missing => (migrated(root).unwrap_or_else(|| rebuilt(root)), false),
+        Stored::Damaged => (rebuilt(root), true),
+    };
+    // A build filed under a version its client does not play (it could not tell when filed).
+    let wrong: Vec<(String, String)> = state
+        .builds
+        .keys()
+        .filter_map(|game| {
+            let said = reply_game(&state.installed(root, game)?.client)?;
+            (said != *game).then(|| (game.clone(), said))
+        })
+        .collect();
+    for (game, said) in wrong {
+        state.relabel(&game, &said);
+    }
+    (state, damaged)
 }
 
 /// Whether the state was written; `current.json` goes once it is.
 fn write_state(root: &Path, state: &State) -> bool {
+    if state.keep_file {
+        return false;
+    }
+    // Each build's whole SHA-256 beside it first.
+    for build in state.builds.values().filter(|b| is_sha256(&b.sha256)) {
+        let marker = build_dir(root, &build.sha256).join(MARKER);
+        if fs::read_to_string(&marker).ok().as_deref() != Some(build.sha256.as_str()) {
+            let _ = fs::write(marker, &build.sha256);
+        }
+    }
     let written = serde_json::to_value(state).map_err(io::Error::other).and_then(|value| {
         fs::create_dir_all(root)?;
         write_json_file(&root.join(STATE), &value, 4)
@@ -241,19 +384,23 @@ fn write_state(root: &Path, state: &State) -> bool {
 /// The build here for Minecraft `game`, nothing looked at or downloaded.
 pub fn present(minecraft: &Path, game: &str) -> Option<Installed> {
     let root = root(minecraft);
-    load(&root).installed(&root, game)
+    load(&root).0.installed(&root, game)
 }
 
 /// The newest version with a build here; else the newest nightly's, else 26.3.
 pub fn newest_here(minecraft: &Path) -> String {
     let root = root(minecraft);
-    let state = load(&root);
+    let state = load(&root).0;
     state.best(&root).map(|b| b.minecraft).or(state.newest).unwrap_or_else(|| OLD_MINECRAFT.into())
 }
 
-/// The newest nightly's version as last looked at, if it ever was; no network.
+/// The newest nightly's version as last looked at, if a build of it can be started: not one this
+/// launcher refused with none of that version here. No network.
 pub fn known_newest(minecraft: &Path) -> Option<String> {
-    read_state(&root(minecraft))?.newest
+    let Stored::Whole(state) = read_state(&root(minecraft)) else { return None };
+    let newest = state.newest?;
+    let refused = state.newest_sha.is_some_and(|sha| state.refused.contains(&sha));
+    (!refused || state.builds.contains_key(&newest)).then_some(newest)
 }
 
 fn io_error(path: &Path, e: io::Error) -> AppError {
@@ -287,6 +434,10 @@ fn fall_back(here: Option<Installed>, e: AppError) -> AppResult<Installed> {
     }
 }
 
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> AppResult<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| AppError::internal(e.to_string()))
+}
+
 async fn ensure_from<S: Source>(
     source: &S,
     root: &Path,
@@ -296,12 +447,20 @@ async fn ensure_from<S: Source>(
     if let Some(wrong) = asked.filter(|g| !release::game_version(g)) {
         return Err(AppError::new(ErrorCode::InvalidInput, format!("no Minecraft version {wrong:?}")));
     }
-    let mut state = load(root);
-    if root.join(OLD_STATE).is_file() {
+    let at = root.to_path_buf();
+    let (mut state, damaged) = blocking(move || load(&at)).await?;
+    if damaged {
+        if let Err(e) = backup_corrupt_file(&root.join(STATE)) {
+            tracing::warn!("Unable to put Horizon's damaged builds.json aside: {e}");
+            state.keep_file = true;
+        }
+        write_state(root, &state);
+    } else if root.join(OLD_STATE).is_file() {
         write_state(root, &state);
     }
-    let here = asked.or(state.newest.as_deref()).and_then(|g| state.installed(root, g));
-    if let Some(found) = here.as_ref().filter(|_| now.saturating_sub(state.checked) < DAY) {
+    let wanted = asked.map(str::to_string).or_else(|| state.newest.clone());
+    let here = wanted.as_deref().and_then(|g| state.installed(root, g));
+    if let Some(found) = here.as_ref().filter(|found| state.fresh(&found.minecraft, now)) {
         return Ok(found.clone());
     }
     let nightly = match source.nightly().await {
@@ -312,66 +471,86 @@ async fn ensure_from<S: Source>(
         }
     };
     state.newest = Some(nightly.game.clone());
+    state.newest_sha = Some(nightly.sha256.clone());
+    // The signed word on which version this very build plays.
+    let misfiled = state.builds.iter().find(|(g, b)| b.sha256 == nightly.sha256 && **g != nightly.game);
+    if let Some(game) = misfiled.map(|(g, _)| g.clone()) {
+        state.relabel(&game, &nightly.game);
+    }
     let game = asked.unwrap_or(&nightly.game).to_string();
     let here = state.installed(root, &game);
     let have = here.as_ref().and(state.builds.get(&game)).map(|b| b.sha256.as_str());
-    let release = match decide(&game, &nightly.game, &nightly.sha256, have, state.refused.as_deref()) {
+    let refused = state.refused.contains(&nightly.sha256);
+    let step = decide(&game, &nightly.game, &nightly.sha256, have, refused);
+    let mut from_nightly = step == Step::Download;
+    let mut release = match step {
         Step::Play => {
-            state.checked = now;
-            settle(root, &mut state, &game, &source.named());
+            state.looked(&game, now);
+            settle(source, root, &mut state, &game);
             return fall_back(here, gone(&game, &nightly.game));
         }
-        Step::Download => nightly,
-        Step::Dated => match source.dated(&game, state.refused.as_deref()).await {
+        Step::Download => nightly.clone(),
+        Step::Dated | Step::Refused => match source.dated(&game, &state.refused).await {
             Ok(Some(release)) => release,
             other => {
                 write_state(root, &state);
-                return Err(other.err().unwrap_or_else(|| gone(&game, &nightly.game)));
+                return Err(other.err().unwrap_or_else(|| match step {
+                    Step::Refused => AppError::new(
+                        ErrorCode::LaunchFailed,
+                        "Horizon's newest build is not one this launcher can start",
+                    ),
+                    _ => gone(&game, &nightly.game),
+                }));
             }
         },
-        Step::Refused => {
-            write_state(root, &state);
-            return Err(AppError::new(
-                ErrorCode::LaunchFailed,
-                "Horizon's newest build is not one this launcher can start",
-            ));
-        }
     };
-    if installed(root, &release.sha256, &game).is_none()
-        && let Err(e) = source.fetch(root, &release).await
-    {
-        // `checked` stays: the next start tries again.
+    loop {
+        if installed(root, &release.sha256, &game).is_none()
+            && let Err(e) = source.fetch(root, &release).await
+        {
+            // Not noted as looked at: the next start tries again.
+            write_state(root, &state);
+            return fall_back(here, e);
+        }
+        let proven = match installed(root, &release.sha256, &game) {
+            Some(found) => source.prove(&found).await.map(|()| found),
+            None => Err(Unproven::Silent(AppError::new(
+                ErrorCode::InvalidInput,
+                "Horizon's archive has no game in it",
+            ))),
+        };
+        let why = match proven {
+            Ok(found) => {
+                let entry = Archive { sha256: release.sha256, archive: release.archive, checked: now };
+                state.builds.insert(game.clone(), entry);
+                settle(source, root, &mut state, &game);
+                return Ok(found);
+            }
+            Err(why) => why,
+        };
+        let dir = build_dir(root, &release.sha256);
+        if !source.running() && !state.builds.values().any(|b| build_dir(root, &b.sha256) == dir) {
+            drop_folder(&dir);
+        }
+        let e = match why {
+            Unproven::Refused(e) => {
+                state.refuse(&release.sha256);
+                // None here to fall back on: a dated nightly of the version may start.
+                if from_nightly
+                    && here.is_none()
+                    && let Ok(Some(dated)) = source.dated(&game, &state.refused).await
+                {
+                    (release, from_nightly) = (dated, false);
+                    continue;
+                }
+                e
+            }
+            Unproven::Silent(e) => e,
+        };
+        // The one here plays; the new one is tried again another day.
+        state.looked(&game, now);
         write_state(root, &state);
         return fall_back(here, e);
-    }
-    let proven = match installed(root, &release.sha256, &game) {
-        Some(found) => source.prove(&found).await.map(|()| found),
-        None => Err(Unproven::Silent(AppError::new(
-            ErrorCode::InvalidInput,
-            "Horizon's archive has no game in it",
-        ))),
-    };
-    state.checked = now;
-    match proven {
-        Ok(found) => {
-            state.builds.insert(game.clone(), Archive { sha256: release.sha256, archive: release.archive });
-            settle(root, &mut state, &game, &source.named());
-            Ok(found)
-        }
-        Err(why) => {
-            if !state.builds.values().any(|b| b.sha256 == release.sha256) {
-                drop_folder(&build_dir(root, &release.sha256));
-            }
-            let e = match why {
-                Unproven::Refused(e) => {
-                    state.refused = Some(release.sha256);
-                    e
-                }
-                Unproven::Silent(e) => e,
-            };
-            write_state(root, &state);
-            fall_back(here, e)
-        }
     }
 }
 
@@ -385,48 +564,88 @@ fn gone(game: &str, newest: &str) -> AppError {
     .with_param("newest", newest)
 }
 
-/// Writes the changed state, then removes what no build needs any more.
-fn settle(root: &Path, state: &mut State, starting: &str, named: &BTreeSet<String>) {
-    if write_state(root, state) && clean(root, state, starting, named) {
+/// Writes the changed state, then removes what no build needs any more: nothing while a Horizon
+/// build runs or while some build's version cannot be told.
+fn settle<S: Source>(source: &S, root: &Path, state: &mut State, starting: &str) {
+    if !write_state(root, state) || source.running() {
+        return;
+    }
+    if let Some(named) = source.named()
+        && clean(root, state, starting, &named)
+    {
         write_state(root, state);
     }
 }
 
-/// Drops the versions no build names that are neither started now nor the newest, and the folders
-/// no version's entry names; whether an entry went. What a running game holds stays until next time.
+/// The version a file or folder of `horizon/` is for: `prepared-<version>`, `server-<version>.jar`,
+/// and 26.3's old `prepared`.
+fn version_of(name: &str) -> Option<&str> {
+    if name == "prepared" {
+        return Some(OLD_MINECRAFT);
+    }
+    name.strip_prefix("prepared-")
+        .or_else(|| name.strip_prefix("server-")?.strip_suffix(".jar"))
+        .filter(|g| release::game_version(g))
+}
+
+/// Removes version `game`'s resources and server jar; whether they all went.
+fn drop_resources(root: &Path, game: &str) -> bool {
+    let old = game != OLD_MINECRAFT || drop_folder(&root.join("prepared"));
+    let prepared = drop_folder(&root.join(format!("prepared-{game}")));
+    let jar = server_jar(root, game);
+    let _ = fs::remove_file(&jar);
+    old && prepared && !jar.exists()
+}
+
+/// Drops the versions no build names that are neither started now nor the newest, with their
+/// resources; the folders no version's entry names; what earlier removals left. Whether an entry
+/// went.
 fn clean(root: &Path, state: &mut State, starting: &str, named: &BTreeSet<String>) -> bool {
-    let unneeded: Vec<String> = state
-        .builds
-        .keys()
-        .filter(|g| g.as_str() != starting && state.newest.as_ref() != Some(*g) && !named.contains(*g))
-        .cloned()
-        .collect();
+    let newest = state.newest.clone();
+    let needed = |game: &str| game == starting || newest.as_deref() == Some(game) || named.contains(game);
+    let unneeded: Vec<String> = state.builds.keys().filter(|g| !needed(g)).cloned().collect();
     let mut dropped = false;
     for game in unneeded {
-        if !drop_folder(&build_dir(root, &state.builds[&game].sha256)) {
-            continue;
+        let dir = build_dir(root, &state.builds[&game].sha256);
+        if !busy(&dir) && drop_resources(root, &game) && drop_folder(&dir) {
+            state.builds.remove(&game);
+            dropped = true;
         }
-        state.builds.remove(&game);
-        dropped = true;
-        if game == OLD_MINECRAFT {
-            drop_folder(&root.join("prepared"));
+    }
+    for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".old-") {
+            let _ = fs::remove_dir_all(entry.path());
+        } else if let Some(game) = version_of(&name).filter(|g| !needed(g) && !state.builds.contains_key(*g))
+        {
+            drop_resources(root, game);
         }
-        drop_folder(&root.join(format!("prepared-{game}")));
-        let _ = fs::remove_file(server_jar(root, &game));
     }
     let kept: Vec<PathBuf> = state.builds.values().map(|b| build_dir(root, &b.sha256)).collect();
     for entry in fs::read_dir(root.join("builds")).into_iter().flatten().flatten() {
-        if !kept.contains(&entry.path()) && entry.path().is_dir() {
-            drop_folder(&entry.path());
+        let path = entry.path();
+        if path.is_dir() && !kept.contains(&path) && !state.unidentified.contains(&path) {
+            drop_folder(&path);
         }
     }
     dropped
 }
 
-/// Removes folder `path`, renamed aside first so that one a running game holds stays whole;
-/// whether it is gone.
+/// Whether the client of the build in `dir` runs: a running program cannot be opened for writing
+/// (Windows and Linux; macOS removes a running program's files whole).
+fn busy(dir: &Path) -> bool {
+    find(dir, &exe("horizon-client"), 2).is_some_and(|client| {
+        fs::OpenOptions::new().write(true).open(client).is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+    })
+}
+
+/// Removes folder `path`, unless its client runs (it stays whole then); renamed aside first, so
+/// that what a removal leaves is not taken for a build. Whether it is gone.
 fn drop_folder(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
+    if busy(path) {
+        return false;
+    }
     let mut aside = path.to_path_buf();
     if !name.starts_with(".old-") {
         aside.set_file_name(format!(".old-{name}"));
@@ -439,6 +658,30 @@ fn drop_folder(path: &Path) -> bool {
     true
 }
 
+/// The versions the Horizon builds name; none when some build's record cannot be read (what it
+/// plays is unknown then).
+fn named_versions(versions: &VersionStore) -> Option<BTreeSet<String>> {
+    let builds = versions.list();
+    let folders = match fs::read_dir(versions.games_dir()) {
+        Ok(folders) => folders,
+        Err(e) => return (e.kind() == io::ErrorKind::NotFound).then(BTreeSet::new),
+    };
+    let unread = folders.flatten().any(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        !name.starts_with('.')
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && entry.path().join(RECORD_FILE).exists()
+            && !builds.iter().any(|b| b.key == name)
+    });
+    (!unread).then(|| {
+        builds
+            .into_iter()
+            .filter(|b| engine_of(&b.options) == Some(crate::ENGINE))
+            .filter_map(|b| b.version)
+            .collect()
+    })
+}
+
 struct GitHub<'a> {
     core: &'a CoreApp,
     report: &'a (dyn Fn(f64, f64) + Send + Sync),
@@ -449,11 +692,11 @@ impl Source for GitHub<'_> {
         nightly(&self.core.meta).await
     }
 
-    async fn dated(&self, game: &str, refused: Option<&str>) -> AppResult<Option<Release>> {
+    async fn dated(&self, game: &str, refused: &[String]) -> AppResult<Option<Release>> {
         let mut failed = None;
         for tag in release::dated_tags(&self.core.meta.get_json(DATED_REFS).await?) {
             match dated_release(&self.core.meta, &tag).await {
-                Ok(Some(r)) if r.game == game && Some(r.sha256.as_str()) != refused => return Ok(Some(r)),
+                Ok(Some(r)) if r.game == game && !refused.contains(&r.sha256) => return Ok(Some(r)),
                 Ok(_) => {}
                 Err(e) => failed = Some(e),
             }
@@ -462,24 +705,43 @@ impl Source for GitHub<'_> {
     }
 
     async fn fetch(&self, root: &Path, release: &Release) -> AppResult<()> {
-        download(self.core, root, release, self.report).await
+        let fetched = download(self.core, root, release, self.report).await;
+        // Not the archive the kept checksums name: another try asks for them again.
+        if fetched.as_ref().is_err_and(|e| e.code == ErrorCode::IntegrityMismatch)
+            && let Some((base, _)) = release.url.rsplit_once('/')
+        {
+            forget(&self.core.meta, base);
+        }
+        fetched
     }
 
     async fn prove(&self, found: &Installed) -> Result<(), Unproven> {
         let found = found.clone();
-        tokio::task::spawn_blocking(move || prove(&found))
-            .await
-            .map_err(|e| Unproven::Silent(AppError::internal(e.to_string())))?
+        blocking(move || prove(&found)).await.map_err(Unproven::Silent)?
     }
 
-    fn named(&self) -> BTreeSet<String> {
+    fn named(&self) -> Option<BTreeSet<String>> {
+        named_versions(&self.core.versions)
+    }
+
+    fn running(&self) -> bool {
         self.core
             .versions
             .list()
-            .into_iter()
+            .iter()
             .filter(|b| engine_of(&b.options) == Some(crate::ENGINE))
-            .filter_map(|b| b.version)
-            .collect()
+            .any(|b| self.core.launcher.is_running(&b.key))
+    }
+}
+
+/// Drops the kept answers about the release whose files are under `base`, so that another try asks
+/// again.
+fn forget(meta: &MetaClient, base: &str) {
+    for name in ["SHA256SUMS", "SHA256SUMS.v2.sig", "SHA256SUMS.sig", "sdk.json"] {
+        meta.forget(&format!("{base}/{name}"));
+    }
+    if base == NIGHTLY {
+        meta.forget(NIGHTLY_RELEASE);
     }
 }
 
@@ -531,11 +793,13 @@ async fn nightly(meta: &MetaClient) -> AppResult<Release> {
         signatures.push(sig.map(|s| String::from_utf8_lossy(&s).into_owned()));
     }
     if !release::nightly_signed(title.as_deref(), &sums, signatures[0].as_deref(), signatures[1].as_deref()) {
+        forget(meta, NIGHTLY);
         return Err(unsigned());
     }
     let sums = String::from_utf8_lossy(&sums);
     let sdk = meta.get_bytes(&format!("{NIGHTLY}/sdk.json")).await?;
     let (game, _) = release::sdk_game(&sdk).filter(|_| listed_sdk(&sums, &sdk)).ok_or_else(|| {
+        forget(meta, NIGHTLY);
         AppError::new(ErrorCode::IntegrityMismatch, "Horizon's sdk.json is not the one it signed")
     })?;
     let sha256 = release::checksum(&sums, archive).ok_or_else(|| {
@@ -564,14 +828,15 @@ async fn dated_release(meta: &MetaClient, tag: &str) -> AppResult<Option<Release
         .filter(|(_, commit)| release::dated_signed(tag, commit, sums, &sig) && listed_sdk(&text, sdk));
     let (Some((game, _)), Some(sha256)) = (signed, release::checksum(&text, archive)) else {
         tracing::warn!("Horizon's release {tag} is not used: it is not as Horizon signed it");
+        forget(meta, &format!("{DOWNLOAD}/{tag}"));
         return Ok(None);
     };
     let url = format!("{DOWNLOAD}/{tag}/{archive}");
     Ok(Some(Release { game, sha256, archive: archive.into(), url }))
 }
 
-/// The versions of the dated nightlies, looked at together; a broken one is left out.
-async fn dated_games(meta: &std::sync::Arc<MetaClient>) -> Vec<String> {
+/// The version and archive of each dated nightly, looked at together; a broken one is left out.
+async fn dated_games(meta: &std::sync::Arc<MetaClient>) -> Vec<(String, String)> {
     let refs = meta.get_json(DATED_REFS).await.unwrap_or_else(|e| {
         tracing::warn!("Horizon's older nightlies cannot be listed: {}", e.detail);
         serde_json::Value::Null
@@ -581,7 +846,7 @@ async fn dated_games(meta: &std::sync::Arc<MetaClient>) -> Vec<String> {
         let meta = meta.clone();
         looks.spawn(async move { dated_release(&meta, &tag).await });
     }
-    looks.join_all().await.into_iter().filter_map(|r| r.ok().flatten()).map(|r| r.game).collect()
+    looks.join_all().await.into_iter().filter_map(|r| r.ok().flatten()).map(|r| (r.game, r.sha256)).collect()
 }
 
 /// `games` newest first and once each, marked as the newest nightly's and as here.
@@ -598,36 +863,57 @@ fn listed(mut games: Vec<String>, newest: Option<&str>, here: &[String]) -> Vec<
         .collect()
 }
 
+/// Which version of the list is the newest a build can move to: the newest nightly's (`nightly`),
+/// unless this launcher `refused` it and no other build of that version is among `others`; then the
+/// highest of those.
+fn newest_of(nightly: &str, refused: bool, others: &[String]) -> Option<String> {
+    if !refused || others.iter().any(|g| g == nightly) {
+        return Some(nightly.to_string());
+    }
+    others.iter().max_by_key(|g| release::numbers(g)).cloned()
+}
+
 /// The versions a Horizon build can be made for: the newest nightly's, the dated nightlies' and
 /// those here. Offline: those here.
 pub async fn versions(core: &CoreApp) -> AppResult<Vec<VersionDto>> {
     let root = root(&core.paths.minecraft_dir);
-    let (newest, here) = tokio::task::spawn_blocking(move || {
-        let state = load(&root);
+    let (state, here) = blocking(move || {
+        let state = load(&root).0;
         let here: Vec<String> =
             state.builds.keys().filter(|g| state.installed(&root, g).is_some()).cloned().collect();
-        (state.newest, here)
+        (state, here)
     })
-    .await
-    .map_err(|e| AppError::internal(e.to_string()))?;
+    .await?;
     match nightly(&core.meta).await {
         Ok(look) => {
-            let mut games = dated_games(&core.meta).await;
-            games.push(look.game.clone());
+            let dated = dated_games(&core.meta).await;
+            let mut games: Vec<String> = dated
+                .into_iter()
+                .filter(|(_, sha)| !state.refused.contains(sha))
+                .map(|(game, _)| game)
+                .collect();
             games.extend(here.iter().cloned());
-            Ok(listed(games, Some(&look.game), &here))
+            let refused = state.refused.contains(&look.sha256);
+            let newest = newest_of(&look.game, refused, &games);
+            games.extend(newest.clone());
+            Ok(listed(games, newest.as_deref(), &here))
         }
         Err(e) if here.is_empty() => Err(e),
         Err(e) => {
             tracing::warn!("Horizon's nightly cannot be looked at now: {}", e.detail);
-            Ok(listed(here.clone(), newest.as_deref(), &here))
+            Ok(listed(here.clone(), state.newest.as_deref(), &here))
         }
     }
 }
 
-/// The newest nightly's version, looked at now.
+/// The version a build can be moved to now: the one `versions` marks as the newest.
 pub async fn newest_now(core: &CoreApp) -> AppResult<String> {
-    Ok(nightly(&core.meta).await?.game)
+    let listed = versions(core).await?;
+    listed
+        .into_iter()
+        .find(|v| v.newest)
+        .map(|v| v.minecraft)
+        .ok_or_else(|| AppError::new(ErrorCode::Network, "Horizon's newest version cannot be told now"))
 }
 
 /// Downloads `release`'s archive (checked by its SHA-256) and unpacks it beside its folder first.
@@ -646,7 +932,9 @@ async fn download(
         let _ = fs::remove_dir_all(&part);
         fs::create_dir_all(&part).map_err(|e| io_error(&part, e))?;
         unpack(&file, &part).map_err(|e| io_error(&file, e))?;
-        let _ = fs::remove_dir_all(&dir);
+        // A broken build of this archive makes way; one whose program runs stays, and the
+        // rename fails.
+        drop_folder(&dir);
         fs::rename(&part, &dir).map_err(|e| io_error(&dir, e))?;
         let _ = fs::remove_file(&file);
         Ok(())
@@ -713,7 +1001,7 @@ mod tests {
     }
 
     fn archive(digit: char) -> Archive {
-        Archive { sha256: sha(digit), archive: "a.zip".into() }
+        Archive { sha256: sha(digit), archive: "a.zip".into(), checked: 0 }
     }
 
     fn release(game: &str, digit: char) -> Release {
@@ -742,6 +1030,14 @@ mod tests {
         state
     }
 
+    /// `builds.json`, which must be whole.
+    fn stored(root: &Path) -> State {
+        match read_state(root) {
+            Stored::Whole(state) => state,
+            _ => panic!("builds.json is not whole"),
+        }
+    }
+
     #[derive(Default)]
     struct Fake {
         /// None: offline.
@@ -750,7 +1046,11 @@ mod tests {
         download_fails: bool,
         refused: bool,
         silent: bool,
+        refused_sha: Option<String>,
         named: BTreeSet<String>,
+        /// Some build's record cannot be read.
+        unknown: bool,
+        running: bool,
         fetched: Mutex<Vec<String>>,
     }
 
@@ -769,8 +1069,8 @@ mod tests {
             self.nightly.clone().ok_or_else(offline)
         }
 
-        async fn dated(&self, game: &str, _refused: Option<&str>) -> AppResult<Option<Release>> {
-            Ok(self.dated.clone().filter(|r| r.game == game))
+        async fn dated(&self, game: &str, refused: &[String]) -> AppResult<Option<Release>> {
+            Ok(self.dated.clone().filter(|r| r.game == game && !refused.contains(&r.sha256)))
         }
 
         async fn fetch(&self, root: &Path, release: &Release) -> AppResult<()> {
@@ -782,39 +1082,44 @@ mod tests {
             Ok(())
         }
 
-        async fn prove(&self, _found: &Installed) -> Result<(), Unproven> {
+        async fn prove(&self, found: &Installed) -> Result<(), Unproven> {
             let why = AppError::new(ErrorCode::LaunchFailed, "no");
-            match (self.refused, self.silent) {
+            let one = self.refused_sha.as_ref().is_some_and(|sha| sha.starts_with(&found.id));
+            match (self.refused || one, self.silent) {
                 (true, _) => Err(Unproven::Refused(why)),
                 (_, true) => Err(Unproven::Silent(why)),
                 _ => Ok(()),
             }
         }
 
-        fn named(&self) -> BTreeSet<String> {
-            self.named.clone()
+        fn named(&self) -> Option<BTreeSet<String>> {
+            (!self.unknown).then(|| self.named.clone())
+        }
+
+        fn running(&self) -> bool {
+            self.running
         }
     }
 
     #[test]
     fn a_look_leaves_one_thing_to_do() {
         use Step::{Dated, Download, Play, Refused};
+        // Game, newest, the build here, whether the newest archive was refused.
         let table = [
-            ("26.4", "26.4", None, None, Download),
-            ("26.4", "26.4", Some("old"), None, Download),
-            ("26.4", "26.4", Some("new"), None, Play),
-            ("26.4", "26.4", Some("old"), Some("new"), Play),
-            ("26.4", "26.4", None, Some("new"), Refused),
-            ("26.4", "26.4", Some("old"), Some("other"), Download),
-            ("26.3", "26.4", Some("old"), None, Play),
-            ("26.3", "26.4", None, None, Dated),
-            ("26.3", "26.4", None, Some("new"), Dated),
+            ("26.4", "26.4", None, false, Download),
+            ("26.4", "26.4", Some("old"), false, Download),
+            ("26.4", "26.4", Some("new"), false, Play),
+            ("26.4", "26.4", Some("old"), true, Play),
+            ("26.4", "26.4", None, true, Refused),
+            ("26.3", "26.4", Some("old"), false, Play),
+            ("26.3", "26.4", None, false, Dated),
+            ("26.3", "26.4", None, true, Dated),
         ];
         for (game, newest, here, refused, step) in table {
             assert_eq!(
                 decide(game, newest, "new", here, refused),
                 step,
-                "{game} {newest} {here:?} {refused:?}"
+                "{game} {newest} {here:?} {refused}"
             );
         }
     }
@@ -836,12 +1141,13 @@ mod tests {
                 let client = installed(root.path(), &sha('a'), game).unwrap().client;
                 fs::write(engine::kept_reply(&client), reply).unwrap();
             }
-            let state = load(root.path());
+            let (state, damaged) = load(root.path());
+            assert!(!damaged);
             assert_eq!(state.builds, BTreeMap::from([(game.to_string(), archive('a'))]), "{reply:?}");
-            assert_eq!(state.checked, 0, "the next start looks");
+            assert!(!state.fresh(game, 2 * DAY), "the next start looks");
             assert!(write_state(root.path(), &state));
             assert!(!root.path().join(OLD_STATE).exists());
-            assert_eq!(read_state(root.path()), Some(state));
+            assert_eq!(stored(root.path()), state);
         }
     }
 
@@ -851,7 +1157,10 @@ mod tests {
         let state = serde_json::json!({"newest": "../x", "builds": {
             "../26.3": archive('a'), "26.3": {"sha256": "../../x", "archive": "a.zip"}, "26.4": archive('b')}});
         fs::write(root.path().join(STATE), state.to_string()).unwrap();
-        let read = read_state(root.path()).unwrap();
+        assert!(matches!(read_state(root.path()), Stored::Damaged), "an entry it must drop");
+        let state = serde_json::json!({"newest": "../x", "builds": {"26.4": archive('b')}});
+        fs::write(root.path().join(STATE), state.to_string()).unwrap();
+        let read = stored(root.path());
         assert_eq!(read.builds.keys().collect::<Vec<_>>(), ["26.4"]);
         assert_eq!(read.newest, None);
     }
@@ -863,9 +1172,9 @@ mod tests {
         let source = Fake { nightly: Some(release("26.3", 'b')), refused: true, ..Fake::default() };
         let played = ensure_from(&source, root.path(), Some("26.3"), DAY).await.unwrap();
         assert_eq!(played.id, &sha('a')[..12]);
-        let after = read_state(root.path()).unwrap();
-        assert_eq!(after.builds, before.builds);
-        assert_eq!(after.refused, Some(sha('b')));
+        let after = stored(root.path());
+        assert_eq!(after.builds["26.3"].sha256, before.builds["26.3"].sha256);
+        assert_eq!(after.refused, [sha('b')]);
         assert!(installed(root.path(), &sha('a'), "26.3").is_some());
         assert!(!build_dir(root.path(), &sha('b')).exists(), "the unproven folder goes");
         ensure_from(&source, root.path(), Some("26.3"), 3 * DAY).await.unwrap();
@@ -878,8 +1187,9 @@ mod tests {
         let before = state_of(&[("26.3", 'a')], Some("26.3"), root.path());
         let source = Fake { nightly: Some(release("26.3", 'b')), silent: true, ..Fake::default() };
         assert_eq!(ensure_from(&source, root.path(), None, DAY).await.unwrap().id, &sha('a')[..12]);
-        let after = read_state(root.path()).unwrap();
-        assert_eq!((after.builds, after.refused), (before.builds, None));
+        let after = stored(root.path());
+        assert_eq!(after.builds["26.3"].sha256, before.builds["26.3"].sha256);
+        assert!(after.refused.is_empty());
         ensure_from(&source, root.path(), None, 3 * DAY).await.unwrap();
         assert_eq!(source.fetched().len(), 2);
     }
@@ -896,7 +1206,7 @@ mod tests {
         assert_eq!(e.code, ErrorCode::Network, "none here for that version");
         let failing = Fake { nightly: Some(release("26.3", 'b')), download_fails: true, ..Fake::default() };
         assert_eq!(ensure_from(&failing, root.path(), None, DAY).await.unwrap().id, &sha('a')[..12]);
-        assert_eq!(read_state(root.path()).unwrap().checked, 0, "the next start tries again");
+        assert_eq!(stored(root.path()).builds["26.3"].checked, 0, "the next start tries again");
     }
 
     #[tokio::test]
@@ -959,6 +1269,31 @@ mod tests {
     }
 
     #[test]
+    fn leftovers_of_versions_without_a_build_go_and_nothing_else() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = state_of(&[("26.4", 'a')], Some("26.4"), root.path());
+        let gone = ["prepared", "prepared-26.1", ".old-prepared-26.1", ".old-x"];
+        let kept = ["prepared-26.2", "prepared-26.4", "prepared-old", "preparedness", "downloads"];
+        for folder in gone.iter().chain(&kept) {
+            fs::create_dir_all(root.path().join(folder).join("in")).unwrap();
+        }
+        for jar in ["server-26.1.jar", "server-26.2.jar", "server-26.1.jar.part", "server-x.jar"] {
+            fs::write(root.path().join(jar), b"jar").unwrap();
+        }
+        clean(root.path(), &mut state, "26.4", &BTreeSet::from(["26.2".to_string()]));
+        for folder in gone {
+            assert!(!root.path().join(folder).exists(), "{folder}");
+        }
+        for folder in kept {
+            assert!(root.path().join(folder).exists(), "{folder}");
+        }
+        assert!(!server_jar(root.path(), "26.1").exists());
+        for jar in ["server-26.2.jar", "server-26.1.jar.part", "server-x.jar"] {
+            assert!(root.path().join(jar).exists(), "{jar}");
+        }
+    }
+
+    #[test]
     fn the_old_prepared_folder_serves_26_3_only() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(resources_dir(root.path(), "26.3"), root.path().join("prepared-26.3"));
@@ -1016,5 +1351,215 @@ mod tests {
         fs::create_dir_all(&into).unwrap();
         assert!(unpack(&archive, &into).is_err());
         assert!(!root.path().join("outside.txt").exists());
+    }
+
+    fn answers(root: &Path, digit: char, game: &str) {
+        let client = installed(root, &sha(digit), game).unwrap().client;
+        fs::write(engine::kept_reply(&client), format!(r#"{{"minecraft":"{game}"}}"#)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rv1_a_damaged_state_is_rebuilt_from_the_folders() {
+        let root = tempfile::tempdir().unwrap();
+        state_of(&[("26.3", 'a'), ("26.4.1", 'b')], Some("26.4.1"), root.path());
+        answers(root.path(), 'a', "26.3");
+        answers(root.path(), 'b', "26.4.1");
+        fs::write(root.path().join(STATE), b"\0\0\0\0").unwrap();
+        let aside = || {
+            fs::read_dir(root.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with("builds.json.corrupt-"))
+                .count()
+        };
+        let played = ensure_from(&Fake::default(), root.path(), Some("26.3"), DAY).await;
+        assert_eq!(played.unwrap().minecraft, "26.3", "offline, the rebuilt version plays");
+        let named = BTreeSet::from(["26.3".into(), "26.4.1".into()]);
+        let source = Fake { nightly: Some(release("26.4.1", 'b')), named, ..Fake::default() };
+        ensure_from(&source, root.path(), Some("26.4.1"), DAY).await.unwrap();
+        assert!(build_dir(root.path(), &sha('a')).exists());
+        assert_eq!(source.fetched().len(), 0);
+        assert_eq!(aside(), 1, "the damaged file is kept aside");
+        assert_eq!(stored(root.path()).builds["26.3"].sha256, sha('a'), "whole, from its folder");
+    }
+
+    #[tokio::test]
+    async fn a_rebuilt_build_without_its_checksum_is_replaced_by_the_next_look() {
+        let root = tempfile::tempdir().unwrap();
+        state_of(&[("26.3", 'a')], Some("26.3"), root.path());
+        answers(root.path(), 'a', "26.3");
+        fs::remove_file(build_dir(root.path(), &sha('a')).join(MARKER)).unwrap();
+        fs::remove_file(root.path().join(STATE)).unwrap();
+        assert_eq!(load(root.path()).0.builds["26.3"].sha256, sha('a')[..12]);
+        let source = Fake { nightly: Some(release("26.3", 'a')), ..Fake::default() };
+        ensure_from(&source, root.path(), Some("26.3"), DAY).await.unwrap();
+        assert_eq!(stored(root.path()).builds["26.3"].sha256, sha('a'));
+        assert_eq!(source.fetched().len(), 0, "the same folder serves");
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_identified_is_left_alone_while_rebuilding() {
+        let root = tempfile::tempdir().unwrap();
+        // No kept reply, and programs that cannot answer.
+        unpacked(root.path(), &sha('a'));
+        fs::write(root.path().join(STATE), b"{").unwrap();
+        let source = Fake { nightly: Some(release("26.3", 'b')), ..Fake::default() };
+        ensure_from(&source, root.path(), Some("26.3"), DAY).await.unwrap();
+        assert!(build_dir(root.path(), &sha('a')).exists());
+        ensure_from(&source, root.path(), Some("26.3"), 3 * DAY).await.unwrap();
+        assert!(!build_dir(root.path(), &sha('a')).exists(), "the state is whole now: a leftover");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_removed_while_a_game_runs_or_a_build_s_version_is_unknown() {
+        for (running, unknown) in [(true, false), (false, true)] {
+            let root = tempfile::tempdir().unwrap();
+            state_of(&[("26.2", 'a'), ("26.3", 'b')], Some("26.3"), root.path());
+            fs::create_dir_all(root.path().join("prepared-26.2")).unwrap();
+            let source = Fake { nightly: Some(release("26.3", 'c')), running, unknown, ..Fake::default() };
+            let played = ensure_from(&source, root.path(), Some("26.3"), DAY).await.unwrap();
+            assert_eq!(played.id, &sha('c')[..12], "the new one still comes");
+            for digit in ['a', 'b'] {
+                assert!(build_dir(root.path(), &sha(digit)).exists(), "{running} {unknown}");
+            }
+            assert!(root.path().join("prepared-26.2").exists());
+        }
+    }
+
+    #[test]
+    fn a_build_s_record_that_cannot_be_read_hides_what_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let versions = VersionStore::open(&dir.path().join("state"), &dir.path().join("minecraft"));
+        assert_eq!(named_versions(&versions), Some(BTreeSet::new()), "no builds yet");
+        let mut build = launcher_core::storage::versions::Build::new("H");
+        build.version = Some("26.3".into());
+        build.options.insert("engine".into(), crate::ENGINE.into());
+        versions.create(&mut build).unwrap();
+        assert_eq!(named_versions(&versions), Some(BTreeSet::from(["26.3".into()])));
+        fs::write(versions.games_dir().join(&build.key).join(RECORD_FILE), b"{").unwrap();
+        assert_eq!(named_versions(&versions), None);
+    }
+
+    #[tokio::test]
+    async fn every_refused_build_is_remembered_up_to_eight() {
+        let mut state = State::default();
+        for digit in "0123456789".chars() {
+            state.refuse(&sha(digit));
+        }
+        state.refuse(&sha('2'));
+        assert_eq!(state.refused.len(), MOST_REFUSED);
+        assert_eq!(state.refused.last(), Some(&sha('2')));
+        assert!(!state.refused.contains(&sha('0')) && state.refused.contains(&sha('3')));
+
+        let root = tempfile::tempdir().unwrap();
+        state_of(&[("26.3", 'a'), ("26.4", 'b')], Some("26.4"), root.path());
+        let named = BTreeSet::from(["26.3".into(), "26.4".into()]);
+        let refusing = |digit| Fake {
+            nightly: Some(release("26.4", digit)),
+            refused: true,
+            named: named.clone(),
+            ..Fake::default()
+        };
+        for (day, digit) in [(1, 'c'), (3, 'd'), (5, 'c')] {
+            let source = refusing(digit);
+            ensure_from(&source, root.path(), Some("26.4"), day * DAY).await.unwrap();
+            assert_eq!(source.fetched().len(), usize::from(day < 5), "day {day}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_look_noted_in_the_future_does_not_count() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = state_of(&[("26.3", 'a')], Some("26.3"), root.path());
+        state.looked("26.3", 9 * DAY);
+        assert!(write_state(root.path(), &state));
+        let source = Fake { nightly: Some(release("26.3", 'b')), ..Fake::default() };
+        let played = ensure_from(&source, root.path(), Some("26.3"), 2 * DAY).await.unwrap();
+        assert_eq!(played.id, &sha('b')[..12]);
+    }
+
+    #[test]
+    fn a_refused_nightly_is_the_newest_only_with_another_build_of_its_version() {
+        let others = ["26.4.1", "26.3"].map(str::to_string);
+        assert_eq!(newest_of("26.5", false, &[]), Some("26.5".into()));
+        assert_eq!(newest_of("26.5", true, &others), Some("26.4.1".into()));
+        assert_eq!(newest_of("26.4.1", true, &others), Some("26.4.1".into()));
+        assert_eq!(newest_of("26.5", true, &[]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rv4_a_running_program_s_folder_stays_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = build_dir(root.path(), &sha('a'));
+        let inner = dir.join("horizon");
+        fs::create_dir_all(&inner).unwrap();
+        fs::copy("C:/Windows/System32/PING.EXE", inner.join("horizon-client.exe")).unwrap();
+        fs::write(inner.join("horizon-prepare.exe"), b"x").unwrap();
+        fs::write(inner.join("horizon-wasm-std.wasm"), b"x").unwrap();
+        let mut child = std::process::Command::new(inner.join("horizon-client.exe"))
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let gone = drop_folder(&dir);
+        let left = fs::read_dir(&inner).map(|files| files.count()).unwrap_or(0);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!gone);
+        assert_eq!(left, 3, "nothing half deleted");
+    }
+
+    #[tokio::test]
+    async fn rv2_one_version_s_look_does_not_delay_another_s() {
+        let root = tempfile::tempdir().unwrap();
+        state_of(&[("26.3", 'a'), ("26.4.1", 'b')], Some("26.4.1"), root.path());
+        let named = BTreeSet::from(["26.3".into(), "26.4.1".into()]);
+        let source = Fake { nightly: Some(release("26.4.1", 'c')), named, ..Fake::default() };
+        ensure_from(&source, root.path(), Some("26.3"), 2 * DAY).await.unwrap();
+        let played = ensure_from(&source, root.path(), Some("26.4.1"), 2 * DAY + 60).await.unwrap();
+        assert_eq!(played.id, &sha('c')[..12]);
+    }
+
+    #[tokio::test]
+    async fn rv3_a_mislabelled_build_moves_to_its_version() {
+        let root = tempfile::tempdir().unwrap();
+        unpacked(root.path(), &sha('b'));
+        let old = serde_json::json!({"sha256": sha('b'), "archive": "a.zip", "checked": 9});
+        fs::write(root.path().join(OLD_STATE), old.to_string()).unwrap();
+        // The client cannot answer while migrated; it is a 26.4.1 one.
+        let source = Fake {
+            nightly: Some(release("26.4.1", 'b')),
+            dated: Some(release("26.3", 'a')),
+            named: BTreeSet::from(["26.3".into()]),
+            ..Fake::default()
+        };
+        ensure_from(&source, root.path(), Some("26.3"), 2 * DAY).await.unwrap();
+        let played = ensure_from(&source, root.path(), Some("26.3"), 4 * DAY).await.unwrap();
+        assert_eq!(played.id, &sha('a')[..12], "a real 26.3");
+    }
+
+    #[tokio::test]
+    async fn rv5_a_refused_nightly_is_no_upgrade_target() {
+        let mc = tempfile::tempdir().unwrap();
+        let root = super::root(mc.path());
+        state_of(&[("26.4.1", 'b')], Some("26.4.1"), &root);
+        let source = Fake { nightly: Some(release("26.5", 'c')), refused: true, ..Fake::default() };
+        ensure_from(&source, &root, Some("26.5"), DAY).await.unwrap_err();
+        assert_eq!(known_newest(mc.path()), None);
+    }
+
+    #[tokio::test]
+    async fn rv5_a_refused_nightly_leaves_the_dated_ones_of_its_version() {
+        let root = tempfile::tempdir().unwrap();
+        // The nightly is refused, a dated one of the version starts.
+        let source = Fake {
+            nightly: Some(release("26.5", 'c')),
+            dated: Some(release("26.5", 'd')),
+            refused_sha: Some(sha('c')),
+            ..Fake::default()
+        };
+        let played = ensure_from(&source, root.path(), Some("26.5"), DAY).await.unwrap();
+        assert_eq!(played.id, &sha('d')[..12]);
     }
 }

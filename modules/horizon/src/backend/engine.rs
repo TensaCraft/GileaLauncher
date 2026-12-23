@@ -9,6 +9,7 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
 
 use launcher_core::core_app::CoreApp;
 use launcher_core::feedback::{OperationHandle, OperationSpec};
@@ -23,6 +24,9 @@ use serde_json::Value;
 
 use super::args::{self, Progress, Start};
 use super::install::{self, Installed};
+
+/// How long one of Horizon's programs may take to answer `--launch-api`.
+const ANSWER_LIMIT: Duration = Duration::from_secs(15);
 
 /// Where Horizon keeps the content it switches itself (`docs/api/content.md` in its repository).
 pub const CONTENT: EngineContent = EngineContent {
@@ -61,30 +65,43 @@ impl GameEngine for HorizonEngine {
                 )
                 .with_param("version", &ctx.build.name));
             }
-            let op = core.feedback.begin(
-                OperationSpec::new(Text::key("horizon_preparing"), "install")
-                    .status(Text::key("horizon_preparing"))
-                    .on_build(&ctx.build.key),
-            );
-            match ready(&core, ctx, &op).await {
-                Ok(command) => {
-                    op.finish();
-                    Ok(command)
-                }
-                Err(e) => {
-                    op.fail(match e.params.get("game") {
-                        Some(game) if e.code == ErrorCode::NoCompatibleVersion => {
-                            Text::key("horizon_version_gone").param("game", game)
-                        }
-                        _ => Text::key("horizon_prepare_failed")
-                            .param("version", &ctx.build.name)
-                            .param("error", e.detail.clone()),
-                    });
-                    Err(e)
-                }
-            }
+            let op = preparing(&core, &ctx.build.key);
+            let command = ready(&core, ctx, &op).await;
+            ended(op, &ctx.build.name, command)
         })
     }
+}
+
+/// The operation that shows build `key` being prepared.
+fn preparing(core: &CoreApp, key: &str) -> OperationHandle {
+    core.feedback.begin(
+        OperationSpec::new(Text::key("horizon_preparing"), "install")
+            .status(Text::key("horizon_preparing"))
+            .on_build(key),
+    )
+}
+
+/// Ends `op` as `done` tells: build `name` is ready, or why it is not.
+fn ended<T>(op: OperationHandle, name: &str, done: AppResult<T>) -> AppResult<T> {
+    match &done {
+        Ok(_) => op.finish(),
+        Err(e) => op.fail(match e.params.get("game") {
+            Some(game) if e.code == ErrorCode::NoCompatibleVersion => {
+                Text::key("horizon_version_gone").param("game", game)
+            }
+            _ => Text::key("horizon_prepare_failed").param("version", name).param("error", e.detail.clone()),
+        }),
+    }
+    done
+}
+
+/// Downloads and proves Horizon's build of Minecraft `minecraft` for build `key`, shown as at Play.
+pub(super) async fn bring(core: &CoreApp, key: &str, minecraft: &str) -> AppResult<()> {
+    let name = core.versions.get(key).map(|b| b.name).unwrap_or_default();
+    let op = preparing(core, key);
+    op.status(Text::key("horizon_step_download"));
+    let brought = install::ensure(core, Some(minecraft), &op.progress_reporter()).await;
+    ended(op, &name, brought).map(drop)
 }
 
 /// Everything the build's game needs, then its command, in the order of Horizon's guide for other
@@ -271,12 +288,39 @@ pub(super) fn reply(program: &Path) -> AppResult<(String, bool)> {
         return Ok((reply, true));
     }
     let failed = |e: io::Error| AppError::new(ErrorCode::LaunchFailed, format!("{}: {e}", program.display()));
-    let out = quiet(program).arg("--launch-api").stderr(Stdio::null()).output().map_err(failed)?;
-    let reply = String::from_utf8_lossy(&out.stdout).into_owned();
-    if out.status.success() {
+    let mut command = quiet(program);
+    command.arg("--launch-api");
+    let (reply, succeeded) = answer(command, ANSWER_LIMIT).map_err(failed)?;
+    if succeeded {
         let _ = fs::write(&kept, &reply);
     }
-    Ok((reply, out.status.success()))
+    Ok((reply, succeeded))
+}
+
+/// What `command` printed and whether it succeeded; killed when it has not ended within `limit`.
+fn answer(mut command: Command, limit: Duration) -> io::Result<(String, bool)> {
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let mut out = child.stdout.take();
+    let said = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(out) = out.as_mut() {
+            let _ = out.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let until = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let bytes = said.join().unwrap_or_default();
+            return Ok((String::from_utf8_lossy(&bytes).into_owned(), status.success()));
+        }
+        if Instant::now() >= until {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The options one of Horizon's programs of version `game` offers.
@@ -284,4 +328,21 @@ async fn launch_api(program: &Path, game: &str) -> AppResult<Vec<String>> {
     let program = program.to_path_buf();
     let reply = blocking(move || reply(&program)).await?.0;
     args::offered(&reply, game)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_does_not_answer_is_killed() {
+        let (program, args): (&str, &[&str]) =
+            if cfg!(windows) { ("ping", &["-n", "30", "127.0.0.1"]) } else { ("sleep", &["30"]) };
+        let mut command = Command::new(program);
+        command.args(args);
+        let start = Instant::now();
+        let e = answer(command, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
 }

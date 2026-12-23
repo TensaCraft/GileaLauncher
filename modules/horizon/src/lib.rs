@@ -28,6 +28,7 @@ pub fn provider_info() -> ProviderInfo {
 }
 
 pub mod dto;
+pub mod version;
 
 #[cfg(feature = "backend")]
 pub mod backend;

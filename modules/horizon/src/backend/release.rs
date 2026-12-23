@@ -2,6 +2,7 @@
 //! the signature over them, the Minecraft version their `sdk.json` names and the archive of this
 //! computer's platform.
 
+pub use crate::version::{game_version, newer, numbers};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use ring::signature::{ED25519, UnparsedPublicKey};
@@ -76,14 +77,6 @@ pub fn dated_signed(tag: &str, commit: &str, sums: &[u8], sig: &str) -> bool {
         && signed(&format!("{tag}-{}", &commit[..7]), sums, sig)
 }
 
-/// Whether `version` is a plain dotted Minecraft version (`26.3`, `26.4.1`): nothing else may
-/// become part of a path.
-pub fn game_version(version: &str) -> bool {
-    let parts: Vec<&str> = version.split('.').collect();
-    (2..=4).contains(&parts.len())
-        && parts.iter().all(|p| (1..=4).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit()))
-}
-
 /// The Minecraft version and the commit a build's `sdk.json` names.
 pub fn sdk_game(sdk: &[u8]) -> Option<(String, String)> {
     let sdk: Value = serde_json::from_slice(sdk).ok()?;
@@ -107,21 +100,6 @@ pub fn dated_tags(refs: &Value) -> Vec<String> {
     tags.dedup();
     tags.truncate(MOST_DATED);
     tags
-}
-
-/// A version's numbers, to compare by (empty when it is no version).
-pub fn numbers(version: &str) -> Vec<u32> {
-    if !game_version(version) {
-        return Vec::new();
-    }
-    version.split('.').filter_map(|p| p.parse().ok()).collect()
-}
-
-/// Whether version `a` comes after `b`, number by number (26.10 after 26.9, 26.4.1 after 26.4);
-/// false when either is no version.
-pub fn newer(a: &str, b: &str) -> bool {
-    let (a, b) = (numbers(a), numbers(b));
-    !b.is_empty() && a > b
 }
 
 /// Whether Horizon signed the checksums `sums` of the nightly titled `title`. Its own build's

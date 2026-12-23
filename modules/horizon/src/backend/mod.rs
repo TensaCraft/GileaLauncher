@@ -73,7 +73,8 @@ impl Module for HorizonModule {
             "upgrade" => Box::pin(async move {
                 let args: BuildArgs = parse(args)?;
                 let newest = install::newest_now(&core).await?;
-                let build = upgrade::upgrade(&core, &args.key, &newest)?;
+                let bring = engine::bring(&core, &args.key, &newest);
+                let build = upgrade::upgrade(&core, &args.key, &newest, bring).await?;
                 Ok(json!({"key": build.key, "name": build.name, "minecraft": build.version}))
             }),
             _ => return None,

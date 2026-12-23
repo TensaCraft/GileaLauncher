@@ -77,6 +77,11 @@ impl MetaClient {
         Ok(body)
     }
 
+    /// Drops the kept answer of `url`: the next request asks again.
+    pub fn forget(&self, url: &str) {
+        self.cache().remove(url);
+    }
+
     /// `get_bytes` checked against a SHA-1 when one is known; a mismatch is `DownloadFailed` and
     /// is not kept.
     pub async fn get_verified(&self, url: &str, sha1: Option<&str>) -> AppResult<Vec<u8>> {
@@ -118,6 +123,17 @@ mod tests {
         let mut urls: Vec<&str> = cache.keys().map(String::as_str).collect();
         urls.sort();
         assert_eq!(urls, ["https://a/fresh", "https://a/new"]);
+    }
+
+    #[tokio::test]
+    async fn a_forgotten_answer_is_asked_for_again() {
+        let meta = MetaClient::new(Duration::from_secs(1), Duration::from_secs(60)).unwrap();
+        // Nothing answers there: only the kept answer can be given.
+        let url = "https://127.0.0.1:1/sums";
+        keep(&mut meta.cache(), meta.ttl, url.into(), b"old".to_vec());
+        assert_eq!(meta.get_bytes(url).await.unwrap(), b"old");
+        meta.forget(url);
+        assert_eq!(meta.get_bytes(url).await.unwrap_err().code, ErrorCode::Network);
     }
 
     #[test]
