@@ -7,12 +7,12 @@ mod upgrade;
 
 use launcher_shared::{AppError, BuildDto};
 use leptos::prelude::*;
-use ui_kit::Button;
 use ui_kit::i18n::use_i18n;
 use ui_kit::ipc;
 use ui_kit::module::{
     BuildActionRun, ModuleBuildAction, ModuleBuildBadge, ModuleBuildKind, ModuleOverlay, UiModule,
 };
+use ui_kit::{Button, LatestRequest};
 
 use crate::dto::VersionDto;
 
@@ -81,28 +81,43 @@ enum Versions {
     Ready(Vec<VersionDto>),
 }
 
+/// Numbers a dialog's requests: only the last one's answer changes what it shows.
+type Latest = StoredValue<LatestRequest, LocalStorage>;
+
+fn begin(latest: Latest) -> u64 {
+    latest.try_with_value(LatestRequest::begin).unwrap_or_default()
+}
+
+fn current(latest: Latest, request: u64) -> bool {
+    latest.try_with_value(|l| l.is_current(request)).unwrap_or(false)
+}
+
 /// Asks the backend for the versions into `into`.
-fn load(into: RwSignal<Versions>) {
+fn load(into: RwSignal<Versions>, loads: Latest) {
+    let request = begin(loads);
     into.set(Versions::Loading);
     leptos::task::spawn_local(async move {
         let answer = ipc::module_invoke::<_, Vec<VersionDto>>(crate::ID, "versions", &()).await;
-        let _ = into.try_set(answer.map_or_else(Versions::Failed, Versions::Ready));
+        if current(loads, request) {
+            let _ = into.try_set(answer.map_or_else(Versions::Failed, Versions::Ready));
+        }
     });
 }
 
 /// The line a dialog shows while the versions are looked for, or their error with another try.
 #[component]
-fn VersionsState(versions: RwSignal<Versions>) -> impl IntoView {
+fn VersionsState(versions: RwSignal<Versions>, loads: Latest) -> impl IntoView {
     let i18n = use_i18n();
     move || match versions.get() {
-        Versions::Loading => {
-            Some(view! { <p class="hint">{move || i18n.t("horizon_versions_loading")}</p> }.into_any())
-        }
+        Versions::Loading => Some(
+            view! { <p class="hint" style="margin:0">{move || i18n.t("horizon_versions_loading")}</p> }
+                .into_any(),
+        ),
         Versions::Failed(e) => Some(
             view! {
                 <div class="wrap">
                     <span class="error">{move || i18n.error(&e)}</span>
-                    <Button icon="refresh" on_click=move |_| load(versions)>
+                    <Button icon="refresh" on_click=move |_| load(versions, loads)>
                         {move || i18n.t("horizon_retry")}
                     </Button>
                 </div>

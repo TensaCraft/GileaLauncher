@@ -6,10 +6,11 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::Value;
 use ui_kit::i18n::use_i18n;
-use ui_kit::{Button, Dialog, DialogFooter, DialogTone, Variant, ipc, use_toasts};
+use ui_kit::{Button, Dialog, DialogFooter, DialogTone, LatestRequest, Variant, ipc, use_toasts};
 
-use super::{Versions, VersionsState, load};
+use super::{Versions, VersionsState, begin, current, load};
 use crate::dto::{BuildArgs, VersionDto};
+use crate::version::newer;
 
 thread_local! {
     /// The build whose window was asked for.
@@ -25,7 +26,7 @@ pub fn open(build: BuildDto) {
 /// plays the newest); `None` in the outer sense when the list names no newest one.
 fn target(build: Option<&str>, versions: &[VersionDto]) -> Option<Option<String>> {
     let newest = &versions.iter().find(|v| v.newest)?.minecraft;
-    Some(build.filter(|v| !v.is_empty() && v != newest).map(|_| newest.clone()))
+    Some(build.filter(|v| newer(newest, v)).map(|_| newest.clone()))
 }
 
 #[component]
@@ -37,6 +38,8 @@ pub fn UpgradeHost() -> impl IntoView {
     let versions = RwSignal::new(Versions::Loading);
     let error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
+    let loads = StoredValue::new_local(LatestRequest::new());
+    let shown = StoredValue::new_local(LatestRequest::new());
     let pending = asked.clone();
     Effect::new(move |_| {
         let Some(wanted) = pending.get() else { return };
@@ -44,35 +47,46 @@ pub fn UpgradeHost() -> impl IntoView {
         build.set(Some(wanted));
         error.set(None);
         busy.set(false);
-        load(versions);
+        // An answer about the build shown before is not for this one.
+        begin(shown);
+        load(versions, loads);
         open.set(true);
     });
     let version = move || build.with(|b| b.as_ref().and_then(|b| b.version.clone())).unwrap_or_default();
     // What the build can move to, once the versions are in.
-    let newer = Signal::derive(move || match versions.get() {
+    let next = Signal::derive(move || match versions.get() {
         Versions::Ready(list) => target(Some(&version()), &list).flatten(),
         _ => None,
     });
     let upgrade = move |_| {
         let Some(key) = build.with_untracked(|b| b.as_ref().map(|b| b.key.clone())) else { return };
-        let Some(version) = newer.get_untracked() else { return };
+        let Some(version) = next.get_untracked() else { return };
         if busy.get_untracked() {
             return;
         }
         busy.set(true);
         error.set(None);
+        let request = begin(shown);
         spawn_local(async move {
-            match ipc::module_invoke::<_, Value>(crate::ID, "upgrade", &BuildArgs { key }).await {
+            let answer = ipc::module_invoke::<_, Value>(crate::ID, "upgrade", &BuildArgs { key }).await;
+            // Whether the window that asked is still open on that build.
+            let here = current(shown, request) && open.try_get_untracked() == Some(true);
+            match answer {
                 Ok(done) => {
-                    let _ = open.try_set(false);
+                    if here {
+                        let _ = open.try_set(false);
+                    }
                     let version = done["minecraft"].as_str().map_or(version, str::to_string);
                     toasts.show(Level::Success, i18n.tp("horizon_upgraded", &[("version", version)]), None);
                 }
-                Err(e) => {
+                Err(e) if here => {
                     let _ = error.try_set(Some(i18n.error(&e)));
                 }
+                Err(e) => toasts.show(Level::Error, i18n.error(&e), None),
             }
-            let _ = busy.try_set(false);
+            if current(shown, request) {
+                let _ = busy.try_set(false);
+            }
         });
     };
     let title = Signal::derive(move || i18n.t("horizon_upgrade"));
@@ -87,7 +101,7 @@ pub fn UpgradeHost() -> impl IntoView {
             tone=DialogTone::Warning
         >
             <DialogFooter slot>
-                {move || match newer.get() {
+                {move || match next.get() {
                     Some(version) => view! {
                         <Button variant=Variant::Ghost on_click=move |_| open.set(false)>
                             {move || i18n.t("cancel")}
@@ -110,7 +124,7 @@ pub fn UpgradeHost() -> impl IntoView {
                         .into_any(),
                 }}
             </DialogFooter>
-            <VersionsState versions=versions />
+            <VersionsState versions=versions loads=loads />
             {move || match versions.get() {
                 Versions::Ready(list) => Some(match target(Some(&version()), &list) {
                     Some(Some(new)) => {
@@ -138,7 +152,15 @@ pub fn UpgradeHost() -> impl IntoView {
                         }
                             .into_any()
                     }
-                    None => view! { <p class="hint">{move || i18n.t("horizon_newest_unknown")}</p> }.into_any(),
+                    None => view! {
+                        <div class="wrap">
+                            <span class="hint">{move || i18n.t("horizon_newest_unknown")}</span>
+                            <Button icon="refresh" on_click=move |_| load(versions, loads)>
+                                {move || i18n.t("horizon_retry")}
+                            </Button>
+                        </div>
+                    }
+                        .into_any(),
                 }),
                 _ => None,
             }}
@@ -159,6 +181,7 @@ mod tests {
         assert_eq!(target(Some("26.3"), &list), Some(Some("26.4.1".into())));
         assert_eq!(target(Some("26.4.1"), &list), Some(None));
         assert_eq!(target(Some(""), &list), Some(None), "plays the newest");
+        assert_eq!(target(Some("26.5"), &list), Some(None), "never back");
         assert_eq!(target(Some("26.3"), &list[1..]), None, "offline: the newest is not known");
     }
 }

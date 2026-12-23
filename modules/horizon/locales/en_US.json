@@ -16,7 +16,7 @@
     "horizon_step_download": "Downloading Horizon",
     "horizon_step_prepare": "Preparing the game's files (this may take a few minutes)",
     "horizon_prepare_failed": "Unable to get Horizon ready for “{version}”: {error}",
-    "horizon_version_gone": "Horizon no longer gives builds for Minecraft {game}. Right-click the build — “Update the game version”",
+    "horizon_version_gone": "Horizon no longer offers builds for Minecraft {game}. Right-click the build — “Update the game version”",
     "horizon_build_name": "Horizon {version}",
     "horizon_version_label": "Minecraft version",
     "horizon_version_newest": "{version} — newest",
@@ -30,6 +30,6 @@
     "horizon_upgrade_mods": "Some mods may not work until their authors update them.",
     "horizon_upgrade_backup": "Make a copy of your worlds if they matter to you.",
     "horizon_upgrade_to": "Update to {version}",
-    "horizon_upgraded": "The build is updated to {version}. Press Play to download the game.",
-    "horizon_badge_tip": "Version {version} is out. Right-click — “Update the game version”"
+    "horizon_upgraded": "The build is updated to {version}. Press Play to prepare the game.",
+    "horizon_badge_tip": "Version {version} is out. Click to update"
 }

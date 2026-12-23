@@ -562,6 +562,10 @@
 /* In a build's row the mark is a square like the buttons beside it (a state: no hover). */
 .build-row__actions .sync-mark { flex: none; width: var(--h-md); height: var(--h-md); border-radius: var(--r-sm); background: var(--fill-action); border: 1px solid var(--line-ctl); box-shadow: none; color: var(--primary-light); }
 .build-row__actions .sync-mark .icon { font-size: 19px; }
+/* A mark that does something on a click. */
+button.sync-mark { padding: 0; border: 0; cursor: pointer; }
+button.sync-mark:hover { box-shadow: inset 0 0 0 1px var(--primary-light); }
+.build-row__actions button.sync-mark:hover { border-color: var(--line-3); background: rgba(var(--accent-rgb), 0.1); box-shadow: none; }
 .sync-editor { display: flex; flex-direction: column; gap: 12px; min-height: 380px; }
 .sync-editor > div { display: flex; flex-direction: column; gap: 12px; }
 .sync-editor > div.is-hidden { display: none; }
