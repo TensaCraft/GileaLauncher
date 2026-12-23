@@ -16,5 +16,20 @@
     "horizon_step_download": "Завантажуємо Horizon",
     "horizon_step_prepare": "Готуємо файли гри (це може тривати кілька хвилин)",
     "horizon_prepare_failed": "Не вдалося підготувати Horizon для «{version}»: {error}",
-    "horizon_version_gone": "Horizon більше не роздає збірок для Minecraft {game}. ПКМ на збірці — «Оновити версію гри»"
+    "horizon_version_gone": "Horizon більше не роздає збірок для Minecraft {game}. ПКМ на збірці — «Оновити версію гри»",
+    "horizon_build_name": "Horizon {version}",
+    "horizon_version_label": "Версія Minecraft",
+    "horizon_version_newest": "{version} — найновіша",
+    "horizon_versions_loading": "Шукаємо версії…",
+    "horizon_retry": "Спробувати ще раз",
+    "horizon_older_hint": "Horizon оновлює лише найновішу версію. Моди й виправлення для цієї виходити не будуть.",
+    "horizon_upgrade": "Оновити версію гри",
+    "horizon_up_to_date": "У збірки найновіша версія: {version}",
+    "horizon_newest_unknown": "Не вдалося дізнатися найновішу версію. Перевірте інтернет і спробуйте ще раз.",
+    "horizon_upgrade_worlds": "Світи, відкриті в новій версії, не відкриються в старій. Повернути збірку на {old} не можна.",
+    "horizon_upgrade_mods": "Частина модів може не працювати, доки їх не оновлять автори.",
+    "horizon_upgrade_backup": "Зробіть копію світів, якщо вони вам важливі.",
+    "horizon_upgrade_to": "Оновити до {version}",
+    "horizon_upgraded": "Збірку оновлено до {version}. Натисніть «Грати», щоб завантажити гру.",
+    "horizon_badge_tip": "Вийшла версія {version}. ПКМ — «Оновити версію гри»"
 }

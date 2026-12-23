@@ -1,20 +1,20 @@
-//! The Horizon module's UI: its card in the build wizard and the dialog that makes a Horizon build.
+//! The Horizon module's UI: its card in the build wizard and the dialog that makes a Horizon build,
+//! «Оновити версію гри» in a build's menu, and the mark on builds a newer version is out for.
 
-use launcher_shared::Level;
+mod badge;
+mod create;
+mod upgrade;
+
+use launcher_shared::{AppError, BuildDto};
 use leptos::prelude::*;
-use leptos::task::spawn_local;
-use serde_json::Value;
+use ui_kit::Button;
 use ui_kit::i18n::use_i18n;
-use ui_kit::module::{ModuleBuildKind, UiModule, use_module_host};
-use ui_kit::{Button, Dialog, DialogFooter, Field, TextInput, Variant, ipc, use_toasts};
+use ui_kit::ipc;
+use ui_kit::module::{
+    BuildActionRun, ModuleBuildAction, ModuleBuildBadge, ModuleBuildKind, ModuleOverlay, UiModule,
+};
 
-use crate::dto::CreateArgs;
-
-/// Horizon's own pages, opened from the dialog.
-const LINKS: [(&str, &str); 2] = [
-    ("horizon_site", "https://playhorizon.dev"),
-    ("horizon_source", "https://github.com/horizon-rust/horizon"),
-];
+use crate::dto::VersionDto;
 
 pub struct HorizonUi;
 
@@ -38,7 +38,29 @@ impl UiModule for HorizonUi {
             title: "horizon_kind_title",
             desc: "horizon_kind_desc",
             icon: "rocket_launch",
-            dialog: |open| view! { <CreateDialog open=open /> }.into_any(),
+            dialog: |open| view! { <create::CreateDialog open=open /> }.into_any(),
+        }]
+    }
+
+    fn build_actions(&self) -> Vec<ModuleBuildAction> {
+        vec![ModuleBuildAction {
+            module: crate::ID,
+            id: "horizon_upgrade",
+            icon: "upgrade",
+            label: "horizon_upgrade",
+            run: BuildActionRun::Open(upgrade::open),
+            applies: is_horizon,
+        }]
+    }
+
+    fn overlays(&self) -> Vec<ModuleOverlay> {
+        vec![ModuleOverlay { module: crate::ID, view: || view! { <upgrade::UpgradeHost /> }.into_any() }]
+    }
+
+    fn build_badges(&self) -> Vec<ModuleBuildBadge> {
+        vec![ModuleBuildBadge {
+            module: crate::ID,
+            view: |key| view! { <badge::UpgradeBadge key=key /> }.into_any(),
         }]
     }
 }
@@ -47,77 +69,46 @@ pub fn ui_module() -> Box<dyn UiModule> {
     Box::new(HorizonUi)
 }
 
-/// What a Horizon build is, the name it gets, and Create: the build's first start brings the game.
-#[component]
-fn CreateDialog(open: RwSignal<bool>) -> impl IntoView {
-    let (i18n, toasts) = (use_i18n(), use_toasts());
-    let host = use_module_host();
-    let t = move |key: &'static str| Signal::derive(move || i18n.t(key));
-    let name = RwSignal::new(String::new());
-    let error = RwSignal::new(None::<String>);
-    let creating = RwSignal::new(false);
-    Effect::new(move |_| {
-        if open.get() {
-            name.set(i18n.t("horizon_default_name"));
-            error.set(None);
-        }
-    });
-    let create = move || {
-        if creating.get_untracked() {
-            return;
-        }
-        creating.set(true);
-        let args = CreateArgs { name: name.get_untracked(), ..CreateArgs::default() };
-        spawn_local(async move {
-            match ipc::module_invoke::<_, Value>(crate::ID, "create", &args).await {
-                Ok(_) => {
-                    let _ = open.try_set(false);
-                    toasts.show(Level::Success, i18n.t("horizon_created"), None);
-                    if let Some(host) = host {
-                        host.go.run("/builds".to_string());
-                    }
-                }
-                Err(e) => {
-                    let _ = error.try_set(Some(i18n.error(&e)));
-                }
-            }
-            let _ = creating.try_set(false);
-        });
-    };
-    let link = move |url: &'static str| {
-        spawn_local(async move {
-            let _ = ipc::invoke::<_, ()>("open_url", &serde_json::json!({ "url": url })).await;
-        });
-    };
+fn is_horizon(build: &BuildDto) -> bool {
+    build.engine.as_deref() == Some(crate::ENGINE)
+}
 
-    view! {
-        <Dialog open=open title=t("horizon_kind_title") subtitle=t("horizon_dialog_subtitle") icon="rocket_launch">
-            <DialogFooter slot>
-                <Button variant=Variant::Ghost on_click=move |_| open.set(false)>{move || i18n.t("cancel")}</Button>
-                <Button variant=Variant::Primary icon="add" loading=Signal::derive(move || creating.get()) on_click=move |_| create()>
-                    {move || i18n.t("horizon_create")}
-                </Button>
-            </DialogFooter>
-            <p class="hint">{move || i18n.t("horizon_dialog_about")}</p>
-            <p class="hint">{move || i18n.t("horizon_dialog_account")}</p>
-            <div class="wrap">
-                {LINKS
-                    .iter()
-                    .map(|&(label, url)| view! {
-                        <Button variant=Variant::Ghost icon="open_in_new" on_click=move |_| link(url)>
-                            {move || i18n.t(label)}
-                        </Button>
-                    })
-                    .collect_view()}
-            </div>
-            <Field label=t("version_name_label") error=Signal::derive(move || error.get())>
-                <TextInput
-                    value=name
-                    autofocus=true
-                    invalid=Signal::derive(move || error.get().is_some())
-                    on_enter=Callback::new(move |()| create())
-                />
-            </Field>
-        </Dialog>
+/// The versions `versions` answered with, as a dialog shows them while it waits for them.
+#[derive(Debug, Clone, PartialEq)]
+enum Versions {
+    Loading,
+    Failed(AppError),
+    Ready(Vec<VersionDto>),
+}
+
+/// Asks the backend for the versions into `into`.
+fn load(into: RwSignal<Versions>) {
+    into.set(Versions::Loading);
+    leptos::task::spawn_local(async move {
+        let answer = ipc::module_invoke::<_, Vec<VersionDto>>(crate::ID, "versions", &()).await;
+        let _ = into.try_set(answer.map_or_else(Versions::Failed, Versions::Ready));
+    });
+}
+
+/// The line a dialog shows while the versions are looked for, or their error with another try.
+#[component]
+fn VersionsState(versions: RwSignal<Versions>) -> impl IntoView {
+    let i18n = use_i18n();
+    move || match versions.get() {
+        Versions::Loading => {
+            Some(view! { <p class="hint">{move || i18n.t("horizon_versions_loading")}</p> }.into_any())
+        }
+        Versions::Failed(e) => Some(
+            view! {
+                <div class="wrap">
+                    <span class="error">{move || i18n.error(&e)}</span>
+                    <Button icon="refresh" on_click=move |_| load(versions)>
+                        {move || i18n.t("horizon_retry")}
+                    </Button>
+                </div>
+            }
+            .into_any(),
+        ),
+        Versions::Ready(_) => None,
     }
 }

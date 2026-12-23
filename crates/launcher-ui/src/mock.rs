@@ -310,6 +310,8 @@ pub fn install() {
     ));
     let components = Rc::new(RefCell::new(crate::mock_components::MockComponents::new()));
     let content = Rc::new(RefCell::new(crate::mock_content::MockContent::new()));
+    #[cfg(feature = "mod-horizon")]
+    crate::mock_horizon::seed(&mut builds.borrow_mut(), &mut content.borrow_mut());
     let storage = Rc::new(RefCell::new(crate::mock_storage::MockStorage::new()));
     #[cfg(feature = "mod-backups")]
     let backups = Rc::new(RefCell::new(crate::mock_backups::MockBackups::default()));
@@ -485,14 +487,12 @@ pub fn install() {
             sync.borrow_mut().handle(args["command"].as_str().unwrap_or_default(), &args["args"])
         }
         #[cfg(feature = "mod-horizon")]
-        "module_invoke" if args["module"] == "horizon" && args["command"] == "create" => {
-            let name = args["args"]["name"].as_str().unwrap_or_default();
-            let mut builds = builds.borrow_mut();
-            let build = builds.create_engine(name, module_horizon::CLIENT, "26.4.1", "horizon")?;
-            content.borrow_mut().set_engine(&build.key, module_horizon::CLIENT);
-            builds.emit_builds();
-            Ok(json!({"key": build.key, "name": build.name}))
-        }
+        "module_invoke" if args["module"] == module_horizon::ID => crate::mock_horizon::module(
+            args["command"].as_str().unwrap_or_default(),
+            &args["args"],
+            &mut builds.borrow_mut(),
+            &mut content.borrow_mut(),
+        ),
         #[cfg(feature = "mod-backups")]
         "module_invoke" if args["module"] == "backups" => {
             backups.borrow_mut().handle(args["command"].as_str().unwrap_or_default(), &args["args"])

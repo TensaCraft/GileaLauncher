@@ -11,6 +11,9 @@ pub struct CreateArgs {
     /// A picture on this computer for its card.
     #[serde(default)]
     pub image_path: Option<String>,
+    /// Its Minecraft version, one of `versions`.
+    #[serde(default)]
+    pub minecraft: String,
 }
 
 /// One of `versions`: a Minecraft version a Horizon build can be made for.
@@ -21,4 +24,10 @@ pub struct VersionDto {
     pub newest: bool,
     /// Its build is downloaded.
     pub installed: bool,
+}
+
+/// `upgrade`: the build to move to the newest version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildArgs {
+    pub key: String,
 }

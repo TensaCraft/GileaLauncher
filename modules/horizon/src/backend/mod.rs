@@ -1,5 +1,6 @@
-//! The Horizon module's backend: the signed builds, preparing it from the player's own
-//! Minecraft, starting it as a build's game, and Horizon's registry as its builds' content source.
+//! The Horizon module's backend: the signed builds, preparing one from the player's own Minecraft,
+//! starting it as a build's game, moving a build to a newer version, and Horizon's registry as its
+//! builds' content source.
 
 pub mod args;
 pub mod create;
@@ -7,6 +8,7 @@ pub mod engine;
 pub mod install;
 pub mod registry;
 pub mod release;
+pub mod upgrade;
 
 use std::sync::{Arc, OnceLock, Weak};
 
@@ -16,9 +18,10 @@ use launcher_core::modules::{Module, ModuleFuture};
 use launcher_core::providers::ContentProvider;
 use launcher_shared::provider::ProviderInfo;
 use launcher_shared::{AppError, AppResult, ErrorCode};
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
-use crate::dto::CreateArgs;
+use crate::dto::BuildArgs;
 
 pub struct HorizonModule {
     core: Arc<OnceLock<Weak<CoreApp>>>,
@@ -55,19 +58,29 @@ impl Module for HorizonModule {
     }
 
     fn changes_builds(&self, command: &str) -> bool {
-        command == "create"
+        matches!(command, "create" | "upgrade")
     }
 
     fn call(&self, core: &Arc<CoreApp>, command: &str, args: Value) -> Option<ModuleFuture> {
-        if command != "create" {
-            return None;
-        }
         let core = core.clone();
-        Some(Box::pin(async move {
-            let args: CreateArgs = serde_json::from_value(args)
-                .map_err(|e| AppError::new(ErrorCode::InvalidInput, e.to_string()))?;
-            let build = create::create(&core, &args)?;
-            Ok(json!({"key": build.key, "name": build.name}))
-        }))
+        Some(match command {
+            "create" => Box::pin(async move {
+                let build = create::create(&core, &parse(args)?)?;
+                Ok(json!({"key": build.key, "name": build.name}))
+            }),
+            "versions" => Box::pin(async move { Ok(json!(install::versions(&core).await?)) }),
+            "updates" => Box::pin(async move { Ok(json!(upgrade::updates(&core))) }),
+            "upgrade" => Box::pin(async move {
+                let args: BuildArgs = parse(args)?;
+                let newest = install::newest_now(&core).await?;
+                let build = upgrade::upgrade(&core, &args.key, &newest)?;
+                Ok(json!({"key": build.key, "name": build.name, "minecraft": build.version}))
+            }),
+            _ => return None,
+        })
     }
+}
+
+fn parse<T: DeserializeOwned>(args: Value) -> AppResult<T> {
+    serde_json::from_value(args).map_err(|e| AppError::new(ErrorCode::InvalidInput, e.to_string()))
 }

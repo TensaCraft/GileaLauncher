@@ -1,4 +1,5 @@
-//! Horizon's registry in the browser preview: its content mods, shader packs and a resource pack,
+//! Horizon in the browser preview: its versions and builds (a new one, and one behind the newest
+//! version that can be updated), and its registry's content mods, shader packs and a resource pack,
 //! as a Horizon build's source; an installed one lands in the build's list (the preview's
 //! content), a mod on, a pack off.
 
@@ -11,10 +12,69 @@ use launcher_shared::provider::{
 };
 use launcher_shared::{AppError, AppResult, ContentItem, ContentKind, ErrorCode, Level, Text};
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use crate::mock_builds::{to_value, toast};
+use crate::mock_builds::{MockBuilds, to_value, toast};
 use crate::mock_content::MockContent;
+
+/// The newest nightly's version, and the older one with a build here.
+const NEWEST: &str = "26.4.1";
+const OLDER: &str = "26.3";
+
+fn create(
+    name: &str,
+    minecraft: &str,
+    builds: &mut MockBuilds,
+    content: &mut MockContent,
+) -> AppResult<Value> {
+    let build = builds.create_engine(name, module_horizon::CLIENT, minecraft, module_horizon::ENGINE)?;
+    content.set_engine(&build.key, module_horizon::CLIENT);
+    Ok(json!({"key": build.key, "name": build.name}))
+}
+
+/// The preview's list starts with a build behind the newest version (unless it has none at all).
+pub fn seed(builds: &mut MockBuilds, content: &mut MockContent) {
+    if !builds.snapshot().builds.is_empty() {
+        // The list is new: the name is free.
+        let _ = create(&format!("Horizon {OLDER}"), OLDER, builds, content);
+    }
+}
+
+/// Answers the module's command.
+pub fn module(
+    command: &str,
+    args: &Value,
+    builds: &mut MockBuilds,
+    content: &mut MockContent,
+) -> AppResult<Value> {
+    let text = |name: &str| args[name].as_str().unwrap_or_default();
+    let answer = match command {
+        "versions" => json!([
+            {"minecraft": NEWEST, "newest": true, "installed": false},
+            {"minecraft": OLDER, "newest": false, "installed": true},
+        ]),
+        "updates" => Value::Object(
+            builds
+                .snapshot()
+                .builds
+                .into_iter()
+                .filter(|b| b.engine.as_deref() == Some(module_horizon::ENGINE))
+                .filter(|b| b.version.as_deref() != Some(NEWEST))
+                .map(|b| (b.key, json!(NEWEST)))
+                .collect(),
+        ),
+        "create" => create(text("name"), text("minecraft"), builds, content)?,
+        "upgrade" => {
+            let build = builds.upgrade_engine(text("key"), NEWEST)?;
+            json!({"key": build.key, "name": build.name, "minecraft": build.version})
+        }
+        other => return Err(AppError::new(ErrorCode::InvalidInput, format!("mock horizon: no {other}"))),
+    };
+    if ["create", "upgrade"].contains(&command) {
+        builds.emit_builds();
+    }
+    Ok(answer)
+}
 
 /// Id, kind, name, author, summary, downloads, version, file, size: as the registry lists them.
 type Entry = (
@@ -332,6 +392,24 @@ mod tests {
         let overview: Overview =
             parse(&horizon.handle("provider_overview", &call(overview)).unwrap()).unwrap();
         assert_eq!(overview.notes[0].project_id, "daybreak");
+    }
+
+    #[test]
+    fn the_preview_updates_its_older_build() {
+        let (mut builds, mut content) = (MockBuilds::new(false, false), MockContent::new());
+        seed(&mut builds, &mut content);
+        let behind = module("updates", &Value::Null, &mut builds, &mut content).unwrap();
+        let key = behind.as_object().unwrap().keys().next().unwrap().clone();
+        assert_eq!(behind[&key], NEWEST);
+        let done = module("upgrade", &json!({"key": key}), &mut builds, &mut content).unwrap();
+        assert_eq!(
+            (done["name"].as_str(), done["minecraft"].as_str()),
+            (Some("Horizon 26.4.1"), Some(NEWEST))
+        );
+        assert_eq!(module("updates", &Value::Null, &mut builds, &mut content).unwrap(), json!({}));
+        let mut none = MockBuilds::new(true, false);
+        seed(&mut none, &mut content);
+        assert!(none.snapshot().builds.is_empty(), "a preview without builds stays so");
     }
 
     #[test]

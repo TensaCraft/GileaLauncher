@@ -324,6 +324,24 @@ impl MockBuilds {
         Ok(stored.clone())
     }
 
+    /// A module's build moves to Minecraft `newest`, renamed with it when named after its version,
+    /// as the Horizon module's `upgrade` does.
+    #[cfg(feature = "mod-horizon")]
+    pub fn upgrade_engine(&mut self, key: &str, newest: &str) -> Result<BuildDto, AppError> {
+        let free = |name: &str| self.checked_name(name).is_ok();
+        let renamed = format!("Horizon {newest}");
+        let rename = free(&renamed);
+        let build =
+            self.builds.iter_mut().find(|b| b.key == key).ok_or_else(|| {
+                AppError::new(ErrorCode::VersionNotFound, "mock").with_param("version", key)
+            })?;
+        if rename && build.version.as_ref().is_some_and(|old| build.name == format!("Horizon {old}")) {
+            build.name = renamed;
+        }
+        build.version = Some(newest.into());
+        Ok(build.clone())
+    }
+
     pub fn create_loader(
         &mut self,
         name: &str,
