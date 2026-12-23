@@ -19,6 +19,7 @@ use launcher_core::launch::process::{GameCommand, prepare_launch_log};
 use launcher_core::minecraft::InstallProgress;
 use launcher_core::net::downloader::{DownloadTask, ExpectedHash};
 use launcher_core::settings::GAME_FULLSCREEN_KEY;
+use launcher_core::storage::atomic::atomic_write_text;
 use launcher_shared::{AccountKind, AppError, AppResult, ErrorCode, Text};
 use serde_json::Value;
 
@@ -284,7 +285,10 @@ pub fn kept_reply(program: &Path) -> PathBuf {
 /// kept when it succeeds); whether it succeeded.
 pub(super) fn reply(program: &Path) -> AppResult<(String, bool)> {
     let kept = kept_reply(program);
-    if let Ok(reply) = fs::read_to_string(&kept) {
+    // A file a crash or a full disk left garbled is no reply: the program is asked again.
+    if let Ok(reply) = fs::read_to_string(&kept)
+        && serde_json::from_str::<serde_json::Map<String, Value>>(&reply).is_ok()
+    {
         return Ok((reply, true));
     }
     let failed = |e: io::Error| AppError::new(ErrorCode::LaunchFailed, format!("{}: {e}", program.display()));
@@ -292,7 +296,7 @@ pub(super) fn reply(program: &Path) -> AppResult<(String, bool)> {
     command.arg("--launch-api");
     let (reply, succeeded) = answer(command, ANSWER_LIMIT).map_err(failed)?;
     if succeeded {
-        let _ = fs::write(&kept, &reply);
+        let _ = atomic_write_text(&kept, &reply);
     }
     Ok((reply, succeeded))
 }

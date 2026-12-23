@@ -32,6 +32,8 @@ const STATE: &str = "builds.json";
 const MARKER: &str = "sha256";
 /// How many unstartable builds are remembered.
 const MOST_REFUSED: usize = 8;
+/// The launcher version that judges a build unstartable: another one judges again.
+const JUDGE: &str = env!("CARGO_PKG_VERSION");
 /// The one build's record the launcher kept before `builds.json`.
 const OLD_STATE: &str = "current.json";
 /// The only Minecraft Horizon played while the launcher kept `current.json`: what such a build
@@ -57,6 +59,7 @@ struct State {
     newest_sha: Option<String>,
     /// Builds whose programs this launcher cannot start, the latest last: not downloaded again.
     refused: Vec<String>,
+    refused_by: String,
     /// The build in use for each Minecraft version.
     builds: BTreeMap<String, Archive>,
     /// Folders a rebuild could not identify: left alone this time.
@@ -231,6 +234,7 @@ impl State {
     }
 
     fn refuse(&mut self, sha256: &str) {
+        self.refused_by = JUDGE.into();
         self.refused.retain(|s| s != sha256);
         self.refused.push(sha256.to_string());
         let extra = self.refused.len().saturating_sub(MOST_REFUSED);
@@ -273,14 +277,29 @@ fn read_state(root: &Path) -> Stored {
         return Stored::Damaged;
     }
     state.newest = state.newest.filter(|g| release::game_version(g));
+    if state.refused_by != JUDGE {
+        state.refused.clear();
+    }
     Stored::Whole(state)
 }
 
 /// The version the client says it plays: its kept `--launch-api` reply, else asked now.
 fn reply_game(client: &Path) -> Option<String> {
     let (reply, succeeded) = engine::reply(client).ok()?;
-    let reply: serde_json::Value = serde_json::from_str(&reply).ok().filter(|_| succeeded)?;
+    game_in(&reply).filter(|_| succeeded)
+}
+
+/// The version a `--launch-api` reply names.
+fn game_in(reply: &str) -> Option<String> {
+    let reply: serde_json::Value = serde_json::from_str(reply).ok()?;
     reply["minecraft"].as_str().filter(|g| release::game_version(g)).map(str::to_string)
+}
+
+/// Whether the client of the build in `dir` has told its version: its kept reply names one.
+fn told(dir: &Path) -> bool {
+    find(dir, &exe("horizon-client"), 2)
+        .and_then(|client| fs::read_to_string(engine::kept_reply(&client)).ok())
+        .is_some_and(|reply| game_in(&reply).is_some())
 }
 
 /// What `current.json` told, its build under the version its client says it plays (26.3 when it
@@ -528,12 +547,12 @@ async fn ensure_from<S: Source>(
             }
             Err(why) => why,
         };
-        let dir = build_dir(root, &release.sha256);
-        if !source.running() && !state.builds.values().any(|b| build_dir(root, &b.sha256) == dir) {
-            drop_folder(&dir);
-        }
         let e = match why {
             Unproven::Refused(e) => {
+                let dir = build_dir(root, &release.sha256);
+                if !source.running() && !state.builds.values().any(|b| build_dir(root, &b.sha256) == dir) {
+                    drop_folder(&dir);
+                }
                 state.refuse(&release.sha256);
                 // None here to fall back on: a dated nightly of the version may start.
                 if from_nightly
@@ -598,8 +617,8 @@ fn drop_resources(root: &Path, game: &str) -> bool {
 }
 
 /// Drops the versions no build names that are neither started now nor the newest, with their
-/// resources; the folders no version's entry names; what earlier removals left. Whether an entry
-/// went.
+/// resources; the folders no version's entry names (but the newest nightly's, which may be waiting
+/// to answer); what earlier removals left. Whether an entry went.
 fn clean(root: &Path, state: &mut State, starting: &str, named: &BTreeSet<String>) -> bool {
     let newest = state.newest.clone();
     let needed = |game: &str| game == starting || newest.as_deref() == Some(game) || named.contains(game);
@@ -621,25 +640,33 @@ fn clean(root: &Path, state: &mut State, starting: &str, named: &BTreeSet<String
             drop_resources(root, game);
         }
     }
-    let kept: Vec<PathBuf> = state.builds.values().map(|b| build_dir(root, &b.sha256)).collect();
+    let mut kept: Vec<PathBuf> = state.builds.values().map(|b| build_dir(root, &b.sha256)).collect();
+    let waiting = state.newest_sha.as_ref().filter(|s| is_sha256(s) && !state.refused.contains(s));
+    kept.extend(waiting.map(|s| build_dir(root, s)));
+    // A named version has no build here: a folder that has not told its version may be its.
+    let lost = named.iter().any(|g| state.installed(root, g).is_none());
     for entry in fs::read_dir(root.join("builds")).into_iter().flatten().flatten() {
         let path = entry.path();
-        if path.is_dir() && !kept.contains(&path) && !state.unidentified.contains(&path) {
+        let may_be_lost = lost && !entry.file_name().to_string_lossy().starts_with('.') && !told(&path);
+        if path.is_dir() && !may_be_lost && !kept.contains(&path) && !state.unidentified.contains(&path) {
             drop_folder(&path);
         }
     }
     dropped
 }
 
-/// Whether the client of the build in `dir` runs: a running program cannot be opened for writing
+/// Whether a program of the build in `dir` runs: a running program cannot be opened for writing
 /// (Windows and Linux; macOS removes a running program's files whole).
 fn busy(dir: &Path) -> bool {
-    find(dir, &exe("horizon-client"), 2).is_some_and(|client| {
-        fs::OpenOptions::new().write(true).open(client).is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+    ["horizon-client", "horizon-prepare"].iter().any(|name| {
+        find(dir, &exe(name), 2).is_some_and(|program| {
+            let opened = fs::OpenOptions::new().write(true).open(program);
+            opened.is_err_and(|e| e.kind() != io::ErrorKind::NotFound)
+        })
     })
 }
 
-/// Removes folder `path`, unless its client runs (it stays whole then); renamed aside first, so
+/// Removes folder `path`, unless a program of it runs (it stays whole then); renamed aside first, so
 /// that what a removal leaves is not taken for a build. Whether it is gone.
 fn drop_folder(path: &Path) -> bool {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy().into_owned()) else { return false };
@@ -1052,6 +1079,7 @@ mod tests {
         unknown: bool,
         running: bool,
         fetched: Mutex<Vec<String>>,
+        proofs: Mutex<usize>,
     }
 
     impl Fake {
@@ -1083,6 +1111,7 @@ mod tests {
         }
 
         async fn prove(&self, found: &Installed) -> Result<(), Unproven> {
+            *self.proofs.lock().unwrap() += 1;
             let why = AppError::new(ErrorCode::LaunchFailed, "no");
             let one = self.refused_sha.as_ref().is_some_and(|sha| sha.starts_with(&found.id));
             match (self.refused || one, self.silent) {
@@ -1190,8 +1219,9 @@ mod tests {
         let after = stored(root.path());
         assert_eq!(after.builds["26.3"].sha256, before.builds["26.3"].sha256);
         assert!(after.refused.is_empty());
+        assert!(build_dir(root.path(), &sha('b')).exists(), "kept to be asked again");
         ensure_from(&source, root.path(), None, 3 * DAY).await.unwrap();
-        assert_eq!(source.fetched().len(), 2);
+        assert_eq!((source.fetched().len(), *source.proofs.lock().unwrap()), (1, 2));
     }
 
     #[tokio::test]
@@ -1561,5 +1591,101 @@ mod tests {
         };
         let played = ensure_from(&source, root.path(), Some("26.5"), DAY).await.unwrap();
         assert_eq!(played.id, &sha('d')[..12]);
+    }
+
+    #[tokio::test]
+    async fn z1_a_silent_build_with_none_here_is_downloaded_once() {
+        let root = tempfile::tempdir().unwrap();
+        state_of(&[("26.3", 'a')], Some("26.3"), root.path());
+        let named = BTreeSet::from(["26.3".into()]);
+        let slow = Fake { nightly: Some(release("26.4.1", 'b')), silent: true, named, ..Fake::default() };
+        for _ in 0..3 {
+            ensure_from(&slow, root.path(), Some("26.4.1"), DAY).await.unwrap_err();
+        }
+        assert_eq!((slow.fetched().len(), *slow.proofs.lock().unwrap()), (1, 3), "asked at once");
+        // Another version's start cleans up: the newest nightly's folder waits for its next try.
+        ensure_from(&slow, root.path(), Some("26.3"), DAY).await.unwrap();
+        assert!(build_dir(root.path(), &sha('b')).exists());
+    }
+
+    #[test]
+    fn z2_a_kept_reply_that_is_garbage_is_asked_again() {
+        let root = tempfile::tempdir().unwrap();
+        state_of(&[("26.3", 'a')], Some("26.4.1"), root.path());
+        let found = installed(root.path(), &sha('a'), "26.3").unwrap();
+        for garbage in [&[0u8; 200][..], b"", b"[1]", b"{\"minecraft\""] {
+            fs::write(engine::kept_reply(&found.client), garbage).unwrap();
+            // "not a program" cannot answer: asking it gives Err, trusting the bytes gives Ok.
+            assert!(engine::reply(&found.client).is_err(), "{garbage:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn z3_a_named_version_s_unidentified_folder_is_not_removed() {
+        let root = tempfile::tempdir().unwrap();
+        state_of(&[("26.3", 'a'), ("26.4.1", 'b')], Some("26.4.1"), root.path());
+        answers(root.path(), 'b', "26.4.1");
+        let client = installed(root.path(), &sha('a'), "26.3").unwrap().client;
+        fs::write(engine::kept_reply(&client), [0u8; 200]).unwrap();
+        fs::write(root.path().join(STATE), [0u8; 64]).unwrap();
+        let named = BTreeSet::from(["26.3".into(), "26.4.1".into()]);
+        let source = Fake { nightly: Some(release("26.4.1", 'b')), named, ..Fake::default() };
+        ensure_from(&source, root.path(), Some("26.4.1"), DAY).await.unwrap();
+        assert!(build_dir(root.path(), &sha('a')).exists(), "first round");
+        ensure_from(&source, root.path(), Some("26.4.1"), 3 * DAY).await.unwrap();
+        assert!(build_dir(root.path(), &sha('a')).exists(), "a build still names 26.3");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn z4_a_running_preparer_s_folder_stays_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = build_dir(root.path(), &sha('a'));
+        let inner = dir.join("horizon");
+        fs::create_dir_all(&inner).unwrap();
+        fs::copy("C:/Windows/System32/PING.EXE", inner.join("horizon-prepare.exe")).unwrap();
+        fs::write(inner.join("horizon-client.exe"), b"x").unwrap();
+        let mut child = std::process::Command::new(inner.join("horizon-prepare.exe"))
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let gone = drop_folder(&dir);
+        let client = inner.join("horizon-client.exe").exists();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(!gone && client, "gone={gone} client still there={client}");
+    }
+
+    #[tokio::test]
+    async fn z5_a_refused_folder_left_behind_does_not_win_a_rebuild() {
+        let root = tempfile::tempdir().unwrap();
+        state_of(&[("26.3", 'a')], Some("26.3"), root.path());
+        answers(root.path(), 'a', "26.3");
+        // A refused newer build whose folder stayed as a game ran.
+        let source =
+            Fake { nightly: Some(release("26.3", 'b')), refused: true, running: true, ..Fake::default() };
+        ensure_from(&source, root.path(), Some("26.3"), DAY).await.unwrap();
+        answers(root.path(), 'b', "26.3");
+        fs::write(root.path().join(STATE), b"{").unwrap();
+        let played = ensure_from(&source, root.path(), Some("26.3"), 3 * DAY).await.unwrap();
+        assert_eq!(played.id, &sha('a')[..12]);
+    }
+
+    #[test]
+    fn refusals_of_another_launcher_version_are_forgotten() {
+        let root = tempfile::tempdir().unwrap();
+        let mut state = State::default();
+        state.refuse(&sha('a'));
+        assert!(write_state(root.path(), &state));
+        assert_eq!(stored(root.path()).refused, [sha('a')], "its own stay");
+        for judged_by in [serde_json::json!("0.0.1"), serde_json::Value::Null] {
+            let mut old = serde_json::json!({"refused": [sha('a')]});
+            if !judged_by.is_null() {
+                old["refused_by"] = judged_by;
+            }
+            fs::write(root.path().join(STATE), old.to_string()).unwrap();
+            assert!(stored(root.path()).refused.is_empty(), "{old}");
+        }
     }
 }

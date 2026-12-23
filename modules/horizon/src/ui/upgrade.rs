@@ -1,6 +1,8 @@
 //! «Оновити версію гри» from a build's menu: the version it goes to and what it costs, then the
 //! backend moves it (the game itself comes at the next Play).
 
+use std::collections::BTreeSet;
+
 use launcher_shared::{BuildDto, Level};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -8,7 +10,7 @@ use serde_json::Value;
 use ui_kit::i18n::use_i18n;
 use ui_kit::{Button, Dialog, DialogFooter, DialogTone, LatestRequest, Variant, ipc, use_toasts};
 
-use super::{Versions, VersionsState, begin, current, load};
+use super::{Versions, VersionsState, load};
 use crate::dto::{BuildArgs, VersionDto};
 use crate::version::newer;
 
@@ -37,18 +39,18 @@ pub fn UpgradeHost() -> impl IntoView {
     let build = RwSignal::new(None::<BuildDto>);
     let versions = RwSignal::new(Versions::Loading);
     let error = RwSignal::new(None::<String>);
-    let busy = RwSignal::new(false);
+    // The builds whose upgrade is on its way: its window stays busy however often it is reopened.
+    let running = RwSignal::new(BTreeSet::<String>::new());
+    let busy = Signal::derive(move || {
+        build.with(|b| b.as_ref().is_some_and(|b| running.with(|r| r.contains(&b.key))))
+    });
     let loads = StoredValue::new_local(LatestRequest::new());
-    let shown = StoredValue::new_local(LatestRequest::new());
     let pending = asked.clone();
     Effect::new(move |_| {
         let Some(wanted) = pending.get() else { return };
         pending.set(None);
         build.set(Some(wanted));
         error.set(None);
-        busy.set(false);
-        // An answer about the build shown before is not for this one.
-        begin(shown);
         load(versions, loads);
         open.set(true);
     });
@@ -61,16 +63,17 @@ pub fn UpgradeHost() -> impl IntoView {
     let upgrade = move |_| {
         let Some(key) = build.with_untracked(|b| b.as_ref().map(|b| b.key.clone())) else { return };
         let Some(version) = next.get_untracked() else { return };
-        if busy.get_untracked() {
+        if running.try_update(|r| r.insert(key.clone())) != Some(true) {
             return;
         }
-        busy.set(true);
         error.set(None);
-        let request = begin(shown);
         spawn_local(async move {
-            let answer = ipc::module_invoke::<_, Value>(crate::ID, "upgrade", &BuildArgs { key }).await;
-            // Whether the window that asked is still open on that build.
-            let here = current(shown, request) && open.try_get_untracked() == Some(true);
+            let args = BuildArgs { key: key.clone() };
+            let answer = ipc::module_invoke::<_, Value>(crate::ID, "upgrade", &args).await;
+            running.try_update(|r| r.remove(&key));
+            // Whether the window is open on that build (it may have been closed and opened again).
+            let here = open.try_get_untracked() == Some(true)
+                && build.try_get_untracked().flatten().is_some_and(|b| b.key == key);
             match answer {
                 Ok(done) => {
                     if here {
@@ -83,9 +86,6 @@ pub fn UpgradeHost() -> impl IntoView {
                     let _ = error.try_set(Some(i18n.error(&e)));
                 }
                 Err(e) => toasts.show(Level::Error, i18n.error(&e), None),
-            }
-            if current(shown, request) {
-                let _ = busy.try_set(false);
             }
         });
     };
@@ -109,7 +109,7 @@ pub fn UpgradeHost() -> impl IntoView {
                         <Button
                             variant=Variant::Primary
                             icon="upgrade"
-                            loading=Signal::derive(move || busy.get())
+                            loading=busy
                             on_click=upgrade
                         >
                             {move || i18n.tp("horizon_upgrade_to", &[("version", version.clone())])}
