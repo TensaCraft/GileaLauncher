@@ -1,4 +1,4 @@
-//! Launcher optional module `horizon`: builds that run Horizon, Minecraft 26.3 rewritten in Rust
+//! Launcher optional module `horizon`: builds that run Horizon, Minecraft rewritten in Rust
 //! (github.com/horizon-rust/horizon), started through its Launch API.
 
 use launcher_shared::ContentKind;
@@ -7,8 +7,6 @@ use launcher_shared::provider::ProviderInfo;
 pub const ID: &str = "horizon";
 /// The build option value (`engine`) of a Horizon build.
 pub const ENGINE: &str = "horizon";
-/// The Minecraft version Horizon plays.
-pub const MINECRAFT: &str = "26.3";
 /// A Horizon build's client, as cards and lists name it.
 pub const CLIENT: &str = "Horizon";
 

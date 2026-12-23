@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "build": {
+    "commit": "c666da0ce8ba97d5542e9d321d40f9df10455e29",
+    "game": "26.3",
+    "date": "2026-12-19"
+  },
+  "package_format": 6
+}

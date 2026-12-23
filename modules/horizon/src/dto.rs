@@ -12,3 +12,13 @@ pub struct CreateArgs {
     #[serde(default)]
     pub image_path: Option<String>,
 }
+
+/// One of `versions`: a Minecraft version a Horizon build can be made for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionDto {
+    pub minecraft: String,
+    /// The newest nightly's: the one Horizon keeps updating.
+    pub newest: bool,
+    /// Its build is downloaded.
+    pub installed: bool,
+}

@@ -71,8 +71,8 @@ pub fn prepare_args(
 }
 
 /// The options a `--launch-api` reply (the client's or the preparer's) lists; a build of another
-/// Launch API line, or of another Minecraft than the module's, is refused.
-pub fn offered(reply: &str) -> AppResult<Vec<String>> {
+/// Launch API line, or one that does not play `minecraft`, is refused.
+pub fn offered(reply: &str, minecraft: &str) -> AppResult<Vec<String>> {
     let refused = |why: String| AppError::new(ErrorCode::LaunchFailed, why);
     let reply: Value = serde_json::from_str(reply).map_err(|e| refused(format!("--launch-api: {e}")))?;
     let line = reply["launch_api"].as_str().unwrap_or_default();
@@ -81,8 +81,9 @@ pub fn offered(reply: &str) -> AppResult<Vec<String>> {
             "Horizon's Launch API {line:?}; this launcher speaks {LAUNCH_API_LINE}"
         )));
     }
-    if let Some(game) = reply["minecraft"].as_str().filter(|g| *g != crate::MINECRAFT) {
-        return Err(refused(format!("this Horizon build plays Minecraft {game}, not {}", crate::MINECRAFT)));
+    let game = reply["minecraft"].as_str().unwrap_or_default();
+    if game != minecraft {
+        return Err(refused(format!("this Horizon build plays Minecraft {game:?}, not {minecraft}")));
     }
     Ok(reply["options"]
         .as_array()
@@ -217,7 +218,7 @@ mod tests {
     fn preparing_passes_only_what_the_preparer_offers() {
         let (out, mc, jar, java) =
             (PathBuf::from("out"), PathBuf::from("mc"), PathBuf::from("server.jar"), PathBuf::from("jre"));
-        let all = offered(PREPARE_REPLY).unwrap();
+        let all = offered(PREPARE_REPLY, "26.3").unwrap();
         assert_eq!(prepare_args(&out, &mc, &jar, Some(&java), Some(&all)).unwrap().len(), 12);
         let no_java: Vec<String> = all.iter().filter(|o| *o != "--java-home").cloned().collect();
         let args = prepare_args(&out, &mc, &jar, Some(&java), Some(&no_java)).unwrap();
@@ -231,13 +232,22 @@ mod tests {
 
     #[test]
     fn only_a_build_of_our_launch_api_line_is_asked_for_its_options() {
-        let options = offered(REPLY).unwrap();
+        let options = offered(REPLY, "26.3").unwrap();
         assert!(options.contains(&"--session-stdin".to_string()) && options.len() == 12);
         let newer = REPLY.replace("\"0.1.0\"", "\"0.2.0\"");
-        assert_eq!(offered(&newer).unwrap_err().code, ErrorCode::LaunchFailed);
-        assert_eq!(offered("not json").unwrap_err().code, ErrorCode::LaunchFailed);
-        let other_game = REPLY.replace("\"26.3\"", "\"26.4\"");
-        assert_eq!(offered(&other_game).unwrap_err().code, ErrorCode::LaunchFailed);
+        assert_eq!(offered(&newer, "26.3").unwrap_err().code, ErrorCode::LaunchFailed);
+        assert_eq!(offered("not json", "26.3").unwrap_err().code, ErrorCode::LaunchFailed);
+    }
+
+    #[test]
+    fn only_a_build_of_the_version_asked_for_is_taken() {
+        let newest = REPLY.replace("\"26.3\"", "\"26.4.1\"");
+        assert!(offered(&newest, "26.4.1").is_ok());
+        for (reply, game) in [(REPLY, "26.4.1"), (newest.as_str(), "26.3"), (newest.as_str(), "26.4")] {
+            assert_eq!(offered(reply, game).unwrap_err().code, ErrorCode::LaunchFailed, "{game}");
+        }
+        let silent = REPLY.replace("\"minecraft\":\"26.3\",", "");
+        assert_eq!(offered(&silent, "26.3").unwrap_err().code, ErrorCode::LaunchFailed, "names none");
     }
 
     #[test]
@@ -252,7 +262,7 @@ mod tests {
             join: Some(&join),
         };
         assert_eq!(
-            client_args(&offered(REPLY).unwrap(), &start).unwrap(),
+            client_args(&offered(REPLY, "26.3").unwrap(), &start).unwrap(),
             [
                 "--resources",
                 "res",
@@ -276,7 +286,7 @@ mod tests {
         assert_eq!(client_args(&no_stdin, &start).unwrap_err().code, ErrorCode::LaunchFailed);
         let world = Join::World { folder: "Мій світ".into() };
         let quiet = Start { size: None, fullscreen: false, join: Some(&world), ..start };
-        let args = client_args(&offered(REPLY).unwrap(), &quiet).unwrap();
+        let args = client_args(&offered(REPLY, "26.3").unwrap(), &quiet).unwrap();
         assert!(args.windows(2).any(|w| w == ["--quickPlaySingleplayer", "Мій світ"]));
         assert!(!args.iter().any(|a| a == "--width" || a == "--fullscreen"));
     }

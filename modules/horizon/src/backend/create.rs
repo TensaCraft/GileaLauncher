@@ -1,5 +1,5 @@
-//! A new Horizon build: its record only (version 26.3, its engine); its first start brings the
-//! game. A failed write leaves no folder behind.
+//! A new Horizon build: its record only (its engine; no version: the newest nightly's); its first start brings
+//! the game. A failed write leaves no folder behind.
 
 use std::fs;
 use std::path::Path;
@@ -18,7 +18,6 @@ pub fn create(core: &CoreApp, args: &CreateArgs) -> AppResult<Build> {
     let written = (|| {
         let mut build = Build::new(args.name.trim());
         build.client = Some(CLIENT.into());
-        build.version = Some(crate::MINECRAFT.into());
         build.description = args.description.trim().to_string();
         build.options.insert(ENGINE_OPTION.into(), json!(crate::ENGINE));
         if let Some(path) = args.image_path.as_deref().filter(|p| !p.trim().is_empty()) {

@@ -1,5 +1,5 @@
 //! Horizon's registry (github.com/horizon-rust/horizon-mods) as a content provider: its content
-//! mods, shader packs and resource packs made for the Horizon here, searched, planned and
+//! mods, shader packs and resource packs made for a build's Minecraft version, searched, planned and
 //! downloaded into a Horizon build's game folder, and known there by their SHA-256. A mod is on
 //! once installed; packs are switched in the Installed list, as a Java build's.
 
@@ -28,11 +28,14 @@ use serde_json::Value;
 pub const INDEX: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
 /// The newest index schema read; a newer one may mean something else.
 const SCHEMA: u64 = 1;
-/// The shader API and schema a stock nightly loads (it refuses API 0.2), and its content mods'
-/// APIs: what a Horizon that has not said otherwise is taken to load.
-const SHADER_API: &str = "0.1";
+/// The shader API and schema a stock nightly loads, and its content mods' API: what a Horizon that
+/// has not said otherwise is taken to load.
+const SHADER_API: &str = "0.2";
 const SHADER_SCHEMA: u64 = 1;
-const MOD_API: [&str; 2] = ["0.2", "0.3"];
+const MOD_API: [&str; 1] = ["0.2"];
+/// The other versions a package made for a version is offered on, as (made for, offered on):
+/// Horizon's own rule (`PREVIOUS_GAMES` in their `crates/horizon-mod-package/src/index.rs`).
+const ALSO_ON: [(&str, &str); 2] = [("26.3", "26.4.1"), ("26.4", "26.4.1")];
 /// The largest file the registry lists.
 const MOST_BYTES: u64 = 64 * 1024 * 1024;
 /// The registry's own repository, whose releases hold its files.
@@ -98,7 +101,21 @@ pub struct Version {
     /// The Minecraft version it is for.
     #[serde(default)]
     pub game: String,
+    /// What the registry found in a mod's code (its index does not tell yet).
+    #[serde(default)]
+    pub wasm: Value,
     pub file: RegistryFile,
+}
+
+/// Whether the game would load the code `wasm` tells of: no denied call it uses, no old transport.
+fn loadable(wasm: &Value) -> bool {
+    let unused = wasm["unused_denied_calls"].as_array();
+    wasm["legacy_transport"] != true
+        && wasm["denied_calls"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|call| unused.is_some_and(|u| u.contains(call)))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -182,11 +199,11 @@ fn fetchable(file: &RegistryFile, kind: ContentKind, ending: &str, source: Optio
         && release_url(&file.url, source)
 }
 
-/// What the registry offers a Horizon build's tab of `kind`, in the index's order: each project
-/// with its newest version the game takes. Revoked files, files from elsewhere, shader packs and
-/// mods the Horizon here does not load (`loads`), a server's mods and a native mod's assets are
-/// left out.
-pub fn offers(index: &Value, kind: ContentKind, loads: &Loads) -> AppResult<Vec<Offer>> {
+/// What the registry offers a build of Minecraft `game` in its tab of `kind`, in the index's order:
+/// each project with its newest version the game takes. Revoked files, files from elsewhere, shader
+/// packs and mods the Horizon here does not load (`loads`), a server's mods and a native mod's
+/// assets are left out.
+pub fn offers(index: &Value, kind: ContentKind, loads: &Loads, game: &str) -> AppResult<Vec<Offer>> {
     if index["schema"].as_u64().unwrap_or(SCHEMA) > SCHEMA {
         return Err(AppError::new(ErrorCode::Unsupported, "Horizon's registry has a newer index"));
     }
@@ -216,8 +233,9 @@ pub fn offers(index: &Value, kind: ContentKind, loads: &Loads) -> AppResult<Vec<
             "mod" => loads.mod_api.contains(&version.api) && version.side != "server",
             _ => true,
         };
-        version.game == crate::MINECRAFT
+        (version.game == game || ALSO_ON.contains(&(version.game.as_str(), game)))
             && runs
+            && loadable(&version.wasm)
             && fetchable(&version.file, kind, ending, project.source.as_deref())
             && !revoked.iter().any(|r| match &r.sha256 {
                 Some(sha256) => sha256.eq_ignore_ascii_case(&version.file.sha256),
@@ -389,16 +407,24 @@ impl Registry {
         self.core.meta.get_json(INDEX).await
     }
 
-    /// The registry's offers of `kind` for the Horizon here: the shader packs and mods its client's
-    /// kept `--launch-api` reply says it loads (none yet before its first start: a stock nightly's).
-    async fn offers(&self, kind: ContentKind) -> AppResult<Vec<Offer>> {
+    /// The registry's offers of `kind` for build `key` (none: the newest version here): those its
+    /// Minecraft version takes, and the shader packs and mods that version's client says it loads in
+    /// its kept `--launch-api` reply (none yet before its first start: a stock nightly's).
+    async fn offers(&self, kind: ContentKind, key: &str) -> AppResult<Vec<Offer>> {
+        let named = (!key.is_empty())
+            .then(|| self.core.versions.get(key))
+            .flatten()
+            .and_then(|b| b.version)
+            .filter(|v| !v.is_empty());
         let minecraft = self.core.paths.minecraft_dir.clone();
-        let reply = blocking(move || {
-            let client = super::install::present(&minecraft)?.client;
-            fs::read_to_string(super::engine::kept_reply(&client)).ok()
+        let (game, reply) = blocking(move || {
+            let game = named.unwrap_or_else(|| super::install::newest_here(&minecraft));
+            let reply = super::install::present(&minecraft, &game)
+                .and_then(|here| fs::read_to_string(super::engine::kept_reply(&here.client)).ok());
+            (game, reply)
         })
         .await?;
-        offers(&self.index().await?, kind, &accepted(reply.as_deref()))
+        offers(&self.index().await?, kind, &accepted(reply.as_deref()), &game)
     }
 
     /// Build `key` and its game folder, when Horizon runs it.
@@ -420,8 +446,8 @@ impl Registry {
         })
     }
 
-    async fn offer(&self, kind: ContentKind, project_id: &str) -> AppResult<Offer> {
-        self.offers(kind).await?.into_iter().find(|o| o.project.id == project_id).ok_or_else(|| {
+    async fn offer(&self, kind: ContentKind, project_id: &str, key: &str) -> AppResult<Offer> {
+        self.offers(kind, key).await?.into_iter().find(|o| o.project.id == project_id).ok_or_else(|| {
             AppError::new(ErrorCode::NoCompatibleVersion, format!("the registry offers no {project_id}"))
                 .with_param("name", project_id)
         })
@@ -429,7 +455,7 @@ impl Registry {
 
     async fn plan_for(&self, args: &InstallArgs) -> AppResult<(Build, PathBuf, Offer, PlanDto)> {
         let (build, game) = self.target(&args.key)?;
-        let offer = self.offer(args.kind, &args.project_id).await?;
+        let offer = self.offer(args.kind, &args.project_id, &args.key).await?;
         let dest = destination(&game, args.kind, &offer)?;
         let sha256 = offer.version.file.sha256.clone();
         let at = dest.clone();
@@ -491,7 +517,7 @@ impl Registry {
 
 impl ContentProvider for Registry {
     fn search(&self, args: SearchArgs) -> ProviderFuture<'_, SearchPage> {
-        Box::pin(async move { Ok(page(&self.offers(args.kind).await?, &args)) })
+        Box::pin(async move { Ok(page(&self.offers(args.kind, &args.key).await?, &args)) })
     }
 
     fn plan(&self, args: InstallArgs) -> ProviderFuture<'_, PlanDto> {
@@ -564,7 +590,7 @@ mod tests {
     fn shader_packs_are_offered_as_the_horizon_here_loads_them() {
         assert_eq!(
             (stock().shader_api, stock().shader_schema),
-            (vec!["0.1".to_string()], 1),
+            (vec!["0.2".to_string()], 1),
             "a stock nightly's"
         );
         let reply = r#"{"launch_api":"1.4","options":[],"content":{"mod":{"api":["0.2","0.3"]},
@@ -584,14 +610,17 @@ mod tests {
                 vec![
                     later_schema,
                     schema_two,
-                    version("0.1.1", "0.1", "26.3", "daybreak-0.1.1.hshader", SHA_A),
+                    version("0.1.1", "0.2", "26.3", "daybreak-0.1.1.hshader", SHA_A),
                 ],
             )],
             json!([]),
         );
-        assert_eq!(ids(&offers(&index, ContentKind::ShaderPacks, &newer).unwrap()), [("daybreak", "0.2.0")]);
         assert_eq!(
-            ids(&offers(&index, ContentKind::ShaderPacks, &stock()).unwrap()),
+            ids(&offers(&index, ContentKind::ShaderPacks, &newer, "26.3").unwrap()),
+            [("daybreak", "0.2.0")]
+        );
+        assert_eq!(
+            ids(&offers(&index, ContentKind::ShaderPacks, &stock(), "26.3").unwrap()),
             [("daybreak", "0.1.1")]
         );
     }
@@ -604,11 +633,11 @@ mod tests {
                     "daybreak",
                     "shader",
                     vec![
-                        version("0.2.0", "0.2", "26.3", "daybreak-0.2.0.hshader", SHA_B),
-                        version("0.1.1", "0.1", "26.3", "daybreak-0.1.1.hshader", SHA_A),
+                        version("0.2.0", "0.3", "26.3", "daybreak-0.2.0.hshader", SHA_B),
+                        version("0.1.1", "0.2", "26.3", "daybreak-0.1.1.hshader", SHA_A),
                     ],
                 ),
-                project("old", "shader", vec![version("1.0.0", "0.1", "26.2", "old-1.0.0.hshader", SHA_A)]),
+                project("old", "shader", vec![version("1.0.0", "0.2", "26.2", "old-1.0.0.hshader", SHA_A)]),
                 project("bsl", "shaderpack", vec![version("8.2", "", "26.3", "bsl-8.2.zip", SHA_A)]),
                 project(
                     "panorama",
@@ -621,28 +650,31 @@ mod tests {
             json!([]),
         );
         assert_eq!(
-            ids(&offers(&index, ContentKind::ShaderPacks, &stock()).unwrap()),
+            ids(&offers(&index, ContentKind::ShaderPacks, &stock(), "26.3").unwrap()),
             [("daybreak", "0.1.1"), ("bsl", "8.2")],
             "the shader API a stock nightly loads, for its game; a broken entry is skipped"
         );
         assert_eq!(
-            ids(&offers(&index, ContentKind::ResourcePacks, &stock()).unwrap()),
+            ids(&offers(&index, ContentKind::ResourcePacks, &stock(), "26.3").unwrap()),
             [("panorama", "1.0.0")]
         );
-        assert!(offers(&index, ContentKind::Mods, &stock()).unwrap().is_empty(), "an API it does not load");
+        assert!(
+            offers(&index, ContentKind::Mods, &stock(), "26.3").unwrap().is_empty(),
+            "an API it does not load"
+        );
         let newer = json!({"schema": 2, "projects": [], "revoked": []});
         assert_eq!(
-            offers(&newer, ContentKind::ShaderPacks, &stock()).unwrap_err().code,
+            offers(&newer, ContentKind::ShaderPacks, &stock(), "26.3").unwrap_err().code,
             ErrorCode::Unsupported
         );
     }
 
     #[test]
     fn content_mods_are_offered_as_the_horizon_here_loads_them() {
-        assert_eq!(stock().mod_api, ["0.2", "0.3"], "a stock nightly's");
+        assert_eq!(stock().mod_api, ["0.2"], "a stock nightly's");
         let reply = r#"{"launch_api":"1.4","content":{"mod":{"api":["0.3"]},"shader":{"api":["0.1"]}}}"#;
         assert_eq!(accepted(Some(reply)).mod_api, ["0.3"]);
-        assert_eq!(accepted(Some(r#"{"content":{"shader":{"api":["0.1"]}}}"#)).mod_api, ["0.2", "0.3"]);
+        assert_eq!(accepted(Some(r#"{"content":{"shader":{"api":["0.1"]}}}"#)).mod_api, ["0.2"]);
         let mut old_game = mod_version("1.0.0", "0.2", "both", "old_game-1.0.0.hmod");
         old_game["game"] = json!("26.2");
         let index = index(
@@ -670,7 +702,8 @@ mod tests {
                     "mod",
                     vec![
                         mod_version("4.0.0", "0.4", "both", "lights-4.0.0.hmod"),
-                        mod_version("3.1.4", "0.3", "client", "lights.hmod"),
+                        mod_version("3.2.0", "0.3", "client", "lights-3.2.0.hmod"),
+                        mod_version("3.1.4", "0.2", "client", "lights.hmod"),
                     ],
                 ),
                 project(
@@ -682,14 +715,61 @@ mod tests {
             json!([]),
         );
         assert_eq!(
-            ids(&offers(&index, ContentKind::Mods, &stock()).unwrap()),
+            ids(&offers(&index, ContentKind::Mods, &stock(), "26.3").unwrap()),
             [("flesh_to_leather", "1.0.0"), ("lights", "3.1.4")],
             "its API, a client's side, its game, a plain id, a .hmod file"
         );
         assert_eq!(
-            ids(&offers(&index, ContentKind::Mods, &accepted(Some(reply))).unwrap()),
-            [("lights", "3.1.4")]
+            ids(&offers(&index, ContentKind::Mods, &accepted(Some(reply)), "26.3").unwrap()),
+            [("lights", "3.2.0")]
         );
+    }
+
+    #[test]
+    fn a_package_is_offered_on_the_versions_horizon_takes_it_on() {
+        let made_for = |game: &str| {
+            let mut v = mod_version("1.0.0", "0.2", "both", "a.hmod");
+            v["game"] = json!(game);
+            index(vec![project("lamps", "mod", vec![v])], json!([]))
+        };
+        for (package, game, offered) in [
+            ("26.3", "26.3", 1),
+            ("26.3", "26.4.1", 1),
+            ("26.4", "26.4.1", 1),
+            ("26.4.1", "26.4.1", 1),
+            ("26.2", "26.4.1", 0),
+            ("26.4.1", "26.3", 0),
+            ("26.3", "26.4", 0),
+            ("26.3", "26.5", 0),
+        ] {
+            let found = offers(&made_for(package), ContentKind::Mods, &stock(), game).unwrap();
+            assert_eq!(found.len(), offered, "{package} on {game}");
+        }
+    }
+
+    #[test]
+    fn a_mod_the_game_would_refuse_to_load_is_not_offered() {
+        let with = |wasm: Value| {
+            let mut v = mod_version("1.0.0", "0.2", "both", "a.hmod");
+            if !wasm.is_null() {
+                v["wasm"] = wasm;
+            }
+            let index = index(vec![project("lamps", "mod", vec![v])], json!([]));
+            offers(&index, ContentKind::Mods, &stock(), "26.3").unwrap().len()
+        };
+        assert_eq!(with(Value::Null), 1, "the index says nothing");
+        assert_eq!(
+            with(json!({"denied_calls": [], "unused_denied_calls": [], "legacy_transport": false})),
+            1
+        );
+        assert_eq!(
+            with(json!({"denied_calls": ["a"], "unused_denied_calls": ["a"]})),
+            1,
+            "denied, never used"
+        );
+        assert_eq!(with(json!({"denied_calls": ["a", "b"], "unused_denied_calls": ["a"]})), 0);
+        assert_eq!(with(json!({"denied_calls": ["a"]})), 0);
+        assert_eq!(with(json!({"legacy_transport": true})), 0);
     }
 
     #[test]
@@ -716,7 +796,7 @@ mod tests {
             json!([]),
         );
         assert_eq!(
-            ids(&offers(&index, ContentKind::Mods, &stock()).unwrap()),
+            ids(&offers(&index, ContentKind::Mods, &stock(), "26.3").unwrap()),
             [("flesh", "1.0.0"), ("lights", "1.0.0")],
             "a native mod <id>_... holds its code"
         );
@@ -732,7 +812,7 @@ mod tests {
             )],
             json!([]),
         );
-        let offer = offers(&index, ContentKind::Mods, &stock()).unwrap().remove(0);
+        let offer = offers(&index, ContentKind::Mods, &stock(), "26.3").unwrap().remove(0);
         let game = tempfile::tempdir().unwrap();
         let dest = destination(game.path(), ContentKind::Mods, &offer).unwrap();
         assert_eq!(
@@ -756,8 +836,8 @@ mod tests {
 
     fn index_offer(id: &str, kind: &str, file: &str, tab: ContentKind) -> Offer {
         let index =
-            index(vec![project(id, kind, vec![version("1.0.0", "0.1", "26.3", file, SHA_A)])], json!([]));
-        offers(&index, tab, &stock()).unwrap().remove(0)
+            index(vec![project(id, kind, vec![version("1.0.0", "0.2", "26.3", file, SHA_A)])], json!([]));
+        offers(&index, tab, &stock(), "26.3").unwrap().remove(0)
     }
 
     #[test]
@@ -768,23 +848,23 @@ mod tests {
                     "daybreak",
                     "shader",
                     vec![
-                        version("0.1.2", "0.1", "26.3", "daybreak-0.1.2.hshader", SHA_B),
-                        version("0.1.1", "0.1", "26.3", "daybreak-0.1.1.hshader", SHA_A),
+                        version("0.1.2", "0.2", "26.3", "daybreak-0.1.2.hshader", SHA_B),
+                        version("0.1.1", "0.2", "26.3", "daybreak-0.1.1.hshader", SHA_A),
                     ],
                 ),
-                project("montarc", "shader", vec![version("1.1.1", "0.1", "26.3", "montarc.hshader", SHA_A)]),
+                project("montarc", "shader", vec![version("1.1.1", "0.2", "26.3", "montarc.hshader", SHA_A)]),
             ]
         };
         let one_file =
             index(projects(), json!([{"id": "daybreak", "sha256": SHA_B, "reason": "x", "date": ""}]));
         assert_eq!(
-            ids(&offers(&one_file, ContentKind::ShaderPacks, &stock()).unwrap()),
+            ids(&offers(&one_file, ContentKind::ShaderPacks, &stock(), "26.3").unwrap()),
             [("daybreak", "0.1.1"), ("montarc", "1.1.1")],
             "the file before the revoked one"
         );
         let every_version = index(projects(), json!([{"id": "daybreak", "reason": "x", "date": ""}]));
         assert_eq!(
-            ids(&offers(&every_version, ContentKind::ShaderPacks, &stock()).unwrap()),
+            ids(&offers(&every_version, ContentKind::ShaderPacks, &stock(), "26.3").unwrap()),
             [("montarc", "1.1.1")]
         );
     }
@@ -792,10 +872,10 @@ mod tests {
     #[test]
     fn files_come_only_from_github_releases_and_as_listed() {
         let with_file = |change: &dyn Fn(&mut Value)| {
-            let mut v = version("0.1.1", "0.1", "26.3", "daybreak-0.1.1.hshader", SHA_A);
+            let mut v = version("0.1.1", "0.2", "26.3", "daybreak-0.1.1.hshader", SHA_A);
             change(&mut v["file"]);
             let index = index(vec![project("daybreak", "shader", vec![v])], json!([]));
-            offers(&index, ContentKind::ShaderPacks, &stock()).unwrap().len()
+            offers(&index, ContentKind::ShaderPacks, &stock(), "26.3").unwrap().len()
         };
         assert_eq!(with_file(&|_| {}), 1);
         for own in [
@@ -832,10 +912,10 @@ mod tests {
         let shaders: Vec<Value> = ["daybreak", "montarc", "radiant"]
             .iter()
             .map(|id| {
-                project(id, "shader", vec![version("1.0", "0.1", "26.3", &format!("{id}.hshader"), SHA_A)])
+                project(id, "shader", vec![version("1.0", "0.2", "26.3", &format!("{id}.hshader"), SHA_A)])
             })
             .collect();
-        let all = offers(&index(shaders, json!([])), ContentKind::ShaderPacks, &stock()).unwrap();
+        let all = offers(&index(shaders, json!([])), ContentKind::ShaderPacks, &stock(), "26.3").unwrap();
         let search = |query: &str, offset: u32, limit: u32| SearchArgs {
             key: "h".into(),
             kind: ContentKind::ShaderPacks,
@@ -863,11 +943,11 @@ mod tests {
             vec![project(
                 "daybreak",
                 "shader",
-                vec![version("0.1.1", "0.1", "26.3", "daybreak.hshader", SHA_A)],
+                vec![version("0.1.1", "0.2", "26.3", "daybreak.hshader", SHA_A)],
             )],
             json!([]),
         );
-        let offer = offers(&index, ContentKind::ShaderPacks, &stock()).unwrap().remove(0);
+        let offer = offers(&index, ContentKind::ShaderPacks, &stock(), "26.3").unwrap().remove(0);
         let game = tempfile::tempdir().unwrap();
         let dest = destination(game.path(), ContentKind::ShaderPacks, &offer).unwrap();
         assert_eq!(dest, game.path().join("shaderpacks").join("daybreak.hshader"));
@@ -901,7 +981,7 @@ mod tests {
                 "shader",
                 vec![
                     version("0.2.0", "0.2", "26.3", "daybreak-0.2.0.hshader", SHA_B),
-                    version("0.1.1", "0.1", "26.3", "daybreak-0.1.1.hshader", &ours),
+                    version("0.1.1", "0.2", "26.3", "daybreak-0.1.1.hshader", &ours),
                 ],
             )],
             json!([]),

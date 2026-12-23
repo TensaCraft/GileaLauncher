@@ -488,8 +488,7 @@ pub fn install() {
         "module_invoke" if args["module"] == "horizon" && args["command"] == "create" => {
             let name = args["args"]["name"].as_str().unwrap_or_default();
             let mut builds = builds.borrow_mut();
-            let build =
-                builds.create_engine(name, module_horizon::CLIENT, module_horizon::MINECRAFT, "horizon")?;
+            let build = builds.create_engine(name, module_horizon::CLIENT, "26.4.1", "horizon")?;
             content.borrow_mut().set_engine(&build.key, module_horizon::CLIENT);
             builds.emit_builds();
             Ok(json!({"key": build.key, "name": build.name}))

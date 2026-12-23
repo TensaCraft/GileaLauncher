@@ -1,11 +1,11 @@
 //! A Horizon build's start: only for a Microsoft account that owns Java Edition (Horizon's rule:
 //! it reads the player's own Minecraft files and never downloads Mojang's). First Horizon's build
-//! and what its programs take, then the player's Minecraft 26.3 and its server jar, then the
-//! resources prepared from them; then `horizon-client` with the options its build offers and the
-//! session on its input.
+//! of the build's Minecraft version and what its programs take, then the player's Minecraft of that
+//! version and its server jar, then the resources prepared from them; then `horizon-client` with
+//! the options its build offers and the session on its input.
 
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, OnceLock, Weak};
@@ -23,7 +23,6 @@ use serde_json::Value;
 
 use super::args::{self, Progress, Start};
 use super::install::{self, Installed};
-use crate::MINECRAFT;
 
 /// Where Horizon keeps the content it switches itself (`docs/api/content.md` in its repository).
 pub const CONTENT: EngineContent = EngineContent {
@@ -73,11 +72,14 @@ impl GameEngine for HorizonEngine {
                     Ok(command)
                 }
                 Err(e) => {
-                    op.fail(
-                        Text::key("horizon_prepare_failed")
+                    op.fail(match e.params.get("game") {
+                        Some(game) if e.code == ErrorCode::NoCompatibleVersion => {
+                            Text::key("horizon_version_gone").param("game", game)
+                        }
+                        _ => Text::key("horizon_prepare_failed")
                             .param("version", &ctx.build.name)
                             .param("error", e.detail.clone()),
-                    );
+                    });
                     Err(e)
                 }
             }
@@ -91,19 +93,21 @@ async fn ready(core: &CoreApp, ctx: &EngineContext<'_>, op: &OperationHandle) ->
     let minecraft = &core.paths.minecraft_dir;
     let report = op.progress_reporter();
     op.status(Text::key("horizon_step_download"));
-    let horizon = install::ensure(core, &report).await?;
-    let offered = launch_api(&horizon.client).await?;
+    let asked = ctx.build.version.as_deref().filter(|v| !v.is_empty());
+    let horizon = install::ensure(core, asked, &report).await?;
+    let game = horizon.minecraft.as_str();
+    let offered = launch_api(&horizon.client, game).await?;
     // A build older than the preparer's `--launch-api` answers nothing: it takes every option.
-    let prepares = launch_api(&horizon.prepare).await.ok();
-    op.status(Text::key("horizon_step_minecraft"));
+    let prepares = launch_api(&horizon.prepare, game).await.ok();
+    op.status(Text::key("horizon_step_minecraft").param("version", game));
     let progress = |p: InstallProgress| {
         if let Some(d) = p.download {
             report(d.bytes_done as f64, d.bytes_total.max(1) as f64);
         }
     };
-    let vanilla = core.components.ensure(MINECRAFT, None, false, &progress).await?;
-    let server_jar = server_jar(core, minecraft).await?;
-    let resources = install::root(minecraft).join("prepared");
+    let vanilla = core.components.ensure(game, None, false, &progress).await?;
+    let server_jar = server_jar(core, minecraft, game).await?;
+    let resources = install::resources_dir(&install::root(minecraft), game);
     if !prepared(&horizon, &resources).await {
         op.status(Text::key("horizon_step_prepare"));
         // The Java home: `<home>/bin/java`.
@@ -137,15 +141,15 @@ async fn ready(core: &CoreApp, ctx: &EngineContext<'_>, op: &OperationHandle) ->
         args: args::client_args(&offered, &start)?,
         cwd: ctx.game_dir.to_path_buf(),
         env: Vec::new(),
-        log: prepare_launch_log(ctx.game_dir, crate::ENGINE, MINECRAFT).ok(),
+        log: prepare_launch_log(ctx.game_dir, crate::ENGINE, game).ok(),
         stdin: Some(args::session(&id.username, &id.uuid, &id.access_token, id.xuid.as_deref())),
     })
 }
 
-/// Minecraft's server jar of version 26.3, which Horizon's preparing reads (no launcher keeps it):
-/// downloaded for an owner only, checked by the version's own SHA-1.
-async fn server_jar(core: &CoreApp, minecraft: &Path) -> AppResult<PathBuf> {
-    let json = minecraft.join("versions").join(MINECRAFT).join(format!("{MINECRAFT}.json"));
+/// Minecraft's server jar of version `game`, which Horizon's preparing reads (no launcher keeps
+/// it): downloaded for an owner only, checked by the version's own SHA-1.
+async fn server_jar(core: &CoreApp, minecraft: &Path, game: &str) -> AppResult<PathBuf> {
+    let json = minecraft.join("versions").join(game).join(format!("{game}.json"));
     let version: Value = serde_json::from_slice(
         &fs::read(&json)
             .map_err(|e| AppError::new(ErrorCode::of_io(&e), format!("{}: {e}", json.display())))?,
@@ -153,12 +157,9 @@ async fn server_jar(core: &CoreApp, minecraft: &Path) -> AppResult<PathBuf> {
     .map_err(|e| AppError::new(ErrorCode::InvalidInput, format!("{}: {e}", json.display())))?;
     let server = &version["downloads"]["server"];
     let (Some(url), Some(sha1)) = (server["url"].as_str(), server["sha1"].as_str()) else {
-        return Err(AppError::new(
-            ErrorCode::NoFileFound,
-            format!("Minecraft {MINECRAFT} names no server jar"),
-        ));
+        return Err(AppError::new(ErrorCode::NoFileFound, format!("Minecraft {game} names no server jar")));
     };
-    let jar = install::root(minecraft).join(format!("server-{MINECRAFT}.jar"));
+    let jar = install::server_jar(&install::root(minecraft), game);
     let mut task = DownloadTask::new(url, &jar).hash(ExpectedHash::sha1(sha1));
     if let Some(size) = server["size"].as_u64() {
         task = task.size(size);
@@ -262,26 +263,25 @@ pub fn kept_reply(program: &Path) -> PathBuf {
     program.with_file_name(format!("{stem}.launch-api.json"))
 }
 
-/// The options one of Horizon's programs offers (its `--launch-api` reply, kept beside it once
-/// asked).
-async fn launch_api(program: &Path) -> AppResult<Vec<String>> {
+/// One of Horizon's programs' `--launch-api` reply, the one kept beside it, else asked now (and
+/// kept when it succeeds); whether it succeeded.
+pub(super) fn reply(program: &Path) -> AppResult<(String, bool)> {
+    let kept = kept_reply(program);
+    if let Ok(reply) = fs::read_to_string(&kept) {
+        return Ok((reply, true));
+    }
+    let failed = |e: io::Error| AppError::new(ErrorCode::LaunchFailed, format!("{}: {e}", program.display()));
+    let out = quiet(program).arg("--launch-api").stderr(Stdio::null()).output().map_err(failed)?;
+    let reply = String::from_utf8_lossy(&out.stdout).into_owned();
+    if out.status.success() {
+        let _ = fs::write(&kept, &reply);
+    }
+    Ok((reply, out.status.success()))
+}
+
+/// The options one of Horizon's programs of version `game` offers.
+async fn launch_api(program: &Path, game: &str) -> AppResult<Vec<String>> {
     let program = program.to_path_buf();
-    let kept = kept_reply(&program);
-    let reply = blocking(move || {
-        if let Ok(reply) = fs::read_to_string(&kept) {
-            return Ok(reply);
-        }
-        let out = quiet(&program)
-            .arg("--launch-api")
-            .stderr(Stdio::null())
-            .output()
-            .map_err(|e| AppError::new(ErrorCode::LaunchFailed, format!("{}: {e}", program.display())))?;
-        let reply = String::from_utf8_lossy(&out.stdout).into_owned();
-        if out.status.success() {
-            let _ = fs::write(&kept, &reply);
-        }
-        Ok(reply)
-    })
-    .await?;
-    args::offered(&reply)
+    let reply = blocking(move || reply(&program)).await?.0;
+    args::offered(&reply, game)
 }

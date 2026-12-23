@@ -1,4 +1,4 @@
-//! The Horizon module's backend: the signed nightly build, preparing it from the player's own
+//! The Horizon module's backend: the signed builds, preparing it from the player's own
 //! Minecraft, starting it as a build's game, and Horizon's registry as its builds' content source.
 
 pub mod args;
