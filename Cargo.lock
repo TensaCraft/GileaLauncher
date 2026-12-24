@@ -3048,7 +3048,7 @@ dependencies = [
  "flate2",
  "fs4",
  "futures-util",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "hex",
  "hickory-resolver",
  "hound",
