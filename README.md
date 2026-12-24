@@ -196,7 +196,7 @@ What the launcher keeps and sends, and who it talks to: [docs/en/privacy.md](doc
 
 - Questions and help: [Discord](https://discord.com/invite/mftAjQA4Pp).
 - If the game crashes, its error window opens the crash report and the game's log; most often a build's mods are the cause.
-- A problem with the launcher itself: "Report" on the failure's notice, or Support → "A problem with the launcher". The report carries the launcher's own log, never the game's.
+- To report a problem, choose "Report" on the failure notice or open Support → "A problem with the launcher". You can choose which logs and diagnostics to include before sending. See the [privacy policy](docs/en/privacy.md#reports).
 - Bugs and suggestions: [Issues](https://github.com/TensaCraft/GileaLauncher/issues).
 
 For developers: [docs/](docs/en/README.md).

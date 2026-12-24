@@ -59,21 +59,22 @@ The Windows installer adds the usual entries of an installed program (its line i
 
 ## Reports
 
-Reports are about the launcher itself, so that its problems can be found and fixed. A report is sent only when you press a button, to `gigabait.uk`:
+The launcher sends a report to `gigabait.uk` only after you confirm sending it. You can open or send a report:
 
 - "Report" on the notice of a failed operation (installing a version, a loader or a modpack, updating the launcher…), when the failure looks like the launcher's and not your network's, account's or computer's;
 - "A problem with the launcher" in the Support window, where you describe what happened;
-- the question after the launcher crashed, at its next start ("Don't send" deletes the crash's note);
+- from the prompt shown the next time the launcher starts after a launcher crash ("Don’t send" deletes the crash note);
+- from a game crash notice, which opens the report form for the affected build;
 - in the TensaCraft edition: the error window of a server build's install on Home.
 
 A report holds:
 - the error's text and code, or your description;
 - the launcher's version, the system (OS) and the launcher's recent activity;
 - for a crash of the launcher: its error's text and place in the launcher's code;
-- the launcher's own log;
+- the launcher log if selected in the report form; it is selected by default in that form;
 - your contact, only if you entered one.
 
-A report never holds the game's logs, crash reports or files. When the game crashes, the launcher only opens those files for you, on your computer: a game's crash is most often its build's mods, not the launcher's.
+When a build is selected in the form, its available diagnostics are selected by default: a game or Java crash report, game and launch logs, and a mod list. You can uncheck any attachment before choosing “Send”. The report can still identify the selected build without these attachments. Opening the form does not send anything.
 
 Before a report is sent, the launcher replaces your home folder's path with `<USER_HOME>` and removes sign-in tokens from its log.
 
